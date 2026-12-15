@@ -22,21 +22,21 @@ import {
   type TurnResult,
 } from './types.js';
 
+/** Configuration options for constructing a {@link ProrootsClient}. */
 export interface ClientOptions {
+  /** Base URL of the Proroots server (defaults to `PROROOTS_URL` or `http://127.0.0.1:8080`). */
   baseUrl?: string;
+  /** Optional bearer token (defaults to `PROROOTS_AUTH_TOKEN`, falling back to `PROROOTS_API_KEY`). */
   authToken?: string;
+  /** Per-request JSON API timeout in milliseconds (default `30000`). */
   timeoutMs?: number;
+  /** Multipart file upload timeout in milliseconds (default `300000`). */
   uploadTimeoutMs?: number;
+  /** Custom `fetch` implementation override (optional). */
   fetch?: typeof globalThis.fetch;
 }
 
-export interface RunAgentOptions {
-  conversationId?: string;
-  input?: string;
-  attachmentIds?: string[];
-  messageId?: number;
-}
-
+/** Options for {@link ProrootsClient.runAutomation}. */
 export interface RunAutomationOptions {
   inputs?: Record<string, unknown>;
   dryRun?: boolean;
@@ -105,7 +105,11 @@ function composeSignal(timeoutMs: number, external?: AbortSignal): AbortSignal {
 }
 
 /**
- * Thin HTTP + WebSocket + SSE client for a running Proroots server (API contract 1).
+ * Thin HTTP + WebSocket + SSE client for a running Proroots server (`api_contract = 1`).
+ *
+ * Reads `PROROOTS_URL` and `PROROOTS_AUTH_TOKEN` (or `PROROOTS_API_KEY`) by default,
+ * refuses to send bearer tokens over cleartext `http://` to non-loopback hosts,
+ * disables automatic HTTP redirects, and validates URL path segments.
  */
 export class ProrootsClient {
   readonly baseUrl: string;
@@ -128,7 +132,7 @@ export class ProrootsClient {
       ''
     ).trim();
     this.timeoutMs = options.timeoutMs ?? 30_000;
-    this.uploadTimeoutMs = options.uploadTimeoutMs ?? 120_000;
+    this.uploadTimeoutMs = options.uploadTimeoutMs ?? 300_000;
     this.fetchImpl = options.fetch ?? globalThis.fetch.bind(globalThis);
 
     this.checkTransportSecurity();
@@ -210,10 +214,12 @@ export class ProrootsClient {
 
   // --- Config & Discovery ---
 
+  /** Fetches server configuration from `GET /api/config`. */
   async getConfig(signal?: AbortSignal): Promise<ServerConfig> {
     return this.requestJson<ServerConfig>('GET', '/api/config', { signal });
   }
 
+  /** Verifies that the server implements `API_CONTRACT === 1` and returns its config. */
   async checkContract(signal?: AbortSignal): Promise<ServerConfig> {
     const cfg = await this.getConfig(signal);
     if (cfg.api_contract !== API_CONTRACT) {
@@ -224,33 +230,44 @@ export class ProrootsClient {
     return cfg;
   }
 
+  /** Probes unauthenticated server version via `GET /api/public/version`. */
   async getVersion(signal?: AbortSignal): Promise<Record<string, unknown>> {
-    return this.requestJson<Record<string, unknown>>('GET', '/api/version', { signal });
+    return this.requestJson<Record<string, unknown>>('GET', '/api/public/version', { signal });
   }
 
+  /** Lists configured models available to the workspace picker (`GET /api/models`). */
   async listModels(signal?: AbortSignal): Promise<Record<string, unknown>[]> {
-    return this.requestJson<Record<string, unknown>[]>('GET', '/api/models', { signal });
+    return (await this.requestJson<Record<string, unknown>[] | null>('GET', '/api/models', { signal })) ?? [];
   }
 
   // --- Agents ---
 
+  /** Lists all configured agents (`GET /api/agents`). */
   async listAgents(signal?: AbortSignal): Promise<Agent[]> {
-    return this.requestJson<Agent[]>('GET', '/api/agents', { signal });
+    return (await this.requestJson<Agent[] | null>('GET', '/api/agents', { signal })) ?? [];
   }
 
+  /** Fetches a single agent definition by ID (`GET /api/agents/{id}`). */
   async getAgent(agentId: string, signal?: AbortSignal): Promise<Agent> {
     const seg = escapeSegment(agentId, 'agentId');
     return this.requestJson<Agent>('GET', `/api/agents/${seg}`, { signal });
   }
 
-  async createAgentYaml(yamlContent: string, signal?: AbortSignal): Promise<Agent> {
-    return this.requestJson<Agent>('POST', '/api/agents', {
+  /** Registers or updates an agent from raw YAML via `POST /api/agents?id={id}`. */
+  async createAgentYaml(
+    agentId: string,
+    yamlContent: string,
+    signal?: AbortSignal,
+  ): Promise<Agent> {
+    const qs = agentId ? `?${new URLSearchParams({ id: agentId }).toString()}` : '';
+    return this.requestJson<Agent>('POST', `/api/agents${qs}`, {
       rawBody: yamlContent,
       contentType: 'application/x-yaml',
       signal,
     });
   }
 
+  /** Deletes an agent definition (`DELETE /api/agents/{id}`). */
   async deleteAgent(agentId: string, signal?: AbortSignal): Promise<void> {
     const seg = escapeSegment(agentId, 'agentId');
     await this.requestJson<void>('DELETE', `/api/agents/${seg}`, {
@@ -259,39 +276,58 @@ export class ProrootsClient {
     });
   }
 
+  /** Hot-reloads agent YAML definitions from disk (`POST /api/agents/reload`). */
   async reloadAgents(signal?: AbortSignal): Promise<Record<string, unknown>> {
     return this.requestJson<Record<string, unknown>>('POST', '/api/agents/reload', { signal });
   }
 
   // --- Conversations ---
 
+  /** Creates a new conversation, optionally binding a workspace `cwd`. */
   async createConversation(title = '', cwd = '', signal?: AbortSignal): Promise<Conversation> {
-    const body: Record<string, string> = {};
-    if (title) body.title = title;
-    if (cwd) body.cwd = cwd;
-    return this.requestJson<Conversation>('POST', '/api/conversations', { body, signal });
+    const created = await this.requestJson<Conversation>('POST', '/api/conversations', {
+      body: { title },
+      signal,
+    });
+    if (cwd) {
+      try {
+        await this.setConversationCwd(created.id, cwd, signal);
+        created.cwd = cwd;
+      } catch (err) {
+        await this.deleteConversation(created.id).catch(() => undefined);
+        throw err;
+      }
+    }
+    return created;
   }
 
+  /** Fetches a conversation and its transcript (`GET /api/conversations/{id}`). */
   async getConversation(conversationId: string, signal?: AbortSignal): Promise<Conversation> {
     const seg = escapeSegment(conversationId, 'conversationId');
     return this.requestJson<Conversation>('GET', `/api/conversations/${seg}`, { signal });
   }
 
+  /** Lists conversations with optional `cwd` and pagination `cursor` filters. */
   async listConversations(
-    opts: { cursor?: string; limit?: number } = {},
+    opts: { cwd?: string; cursor?: string } = {},
     signal?: AbortSignal,
   ): Promise<ConversationList> {
     const params = new URLSearchParams();
+    if (opts.cwd) params.set('cwd', opts.cwd);
     if (opts.cursor) params.set('cursor', opts.cursor);
-    if (opts.limit && opts.limit > 0) params.set('limit', String(opts.limit));
     const qs = params.toString();
-    return this.requestJson<ConversationList>(
+    const raw = await this.requestJson<ConversationList | Conversation[]>(
       'GET',
       `/api/conversations${qs ? `?${qs}` : ''}`,
       { signal },
     );
+    if (Array.isArray(raw)) {
+      return { conversations: raw };
+    }
+    return raw;
   }
 
+  /** Deletes a conversation (`DELETE /api/conversations/{id}`). */
   async deleteConversation(conversationId: string, signal?: AbortSignal): Promise<void> {
     const seg = escapeSegment(conversationId, 'conversationId');
     await this.requestJson<void>('DELETE', `/api/conversations/${seg}`, {
@@ -300,70 +336,77 @@ export class ProrootsClient {
     });
   }
 
-  async updateConversationTitle(
+  /** Updates a conversation's title (`PATCH /api/conversations/{id}/title`). */
+  async setConversationTitle(
     conversationId: string,
     title: string,
     signal?: AbortSignal,
-  ): Promise<Conversation> {
+  ): Promise<void> {
     const seg = escapeSegment(conversationId, 'conversationId');
-    return this.requestJson<Conversation>('PATCH', `/api/conversations/${seg}/title`, {
+    await this.requestJson<void>('PATCH', `/api/conversations/${seg}/title`, {
       body: { title },
       signal,
+      expectVoid: true,
     });
   }
 
+  /** Binds a conversation to a workspace directory (`PATCH /api/conversations/{id}/cwd`). */
   async setConversationCwd(
     conversationId: string,
     cwd: string,
     signal?: AbortSignal,
-  ): Promise<Conversation> {
+  ): Promise<void> {
     const seg = escapeSegment(conversationId, 'conversationId');
-    return this.requestJson<Conversation>('PATCH', `/api/conversations/${seg}/cwd`, {
+    await this.requestJson<void>('PATCH', `/api/conversations/${seg}/cwd`, {
       body: { cwd },
       signal,
+      expectVoid: true,
     });
   }
 
+  /** Sets tool approval mode (`"auto"` or `"ask"`) via `PATCH /api/conversations/{id}/tool-mode`. */
   async setConversationToolMode(
     conversationId: string,
     mode: string,
     signal?: AbortSignal,
-  ): Promise<Conversation> {
+  ): Promise<void> {
     const seg = escapeSegment(conversationId, 'conversationId');
-    return this.requestJson<Conversation>('PATCH', `/api/conversations/${seg}/tool-mode`, {
-      body: { mode },
+    await this.requestJson<void>('PATCH', `/api/conversations/${seg}/tool-mode`, {
+      body: { tool_mode: mode },
       signal,
+      expectVoid: true,
     });
   }
 
+  /** Sets reasoning effort (e.g. `"low"`, `"medium"`, `"high"`) via `PATCH /api/conversations/{id}/reasoning-effort`. */
   async setConversationReasoningEffort(
     conversationId: string,
     effort: string,
     signal?: AbortSignal,
-  ): Promise<Conversation> {
+  ): Promise<void> {
     const seg = escapeSegment(conversationId, 'conversationId');
-    return this.requestJson<Conversation>(
-      'PATCH',
-      `/api/conversations/${seg}/reasoning-effort`,
-      {
-        body: { effort },
-        signal,
-      },
-    );
-  }
-
-  async setConversationRunMode(
-    conversationId: string,
-    mode: string,
-    signal?: AbortSignal,
-  ): Promise<Conversation> {
-    const seg = escapeSegment(conversationId, 'conversationId');
-    return this.requestJson<Conversation>('PATCH', `/api/conversations/${seg}/run-mode`, {
-      body: { mode },
+    await this.requestJson<void>('PATCH', `/api/conversations/${seg}/reasoning-effort`, {
+      body: { reasoning_effort: effort },
       signal,
+      expectVoid: true,
     });
   }
 
+  /** Sets per-thread isolation (`""`, `"sandbox"`, or `"full"`) via `PATCH /api/conversations/{id}/run-mode`. */
+  async setConversationRunMode(
+    conversationId: string,
+    runMode: string,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const seg = escapeSegment(conversationId, 'conversationId');
+    await this.requestJson<void>('PATCH', `/api/conversations/${seg}/run-mode`, {
+      body: { run_mode: runMode },
+      signal,
+      expectVoid: true,
+    });
+  }
+
+  /** Summarizes older transcript turns (`POST /api/conversations/{id}/compact`). */
   async compactConversation(
     conversationId: string,
     signal?: AbortSignal,
@@ -372,69 +415,76 @@ export class ProrootsClient {
     return this.requestJson<Record<string, unknown>>(
       'POST',
       `/api/conversations/${seg}/compact`,
-      { signal },
+      { body: {}, signal },
     );
   }
 
+  /** Reverts the most recent file-mutating step (`POST /api/conversations/{id}/undo`). */
   async undoConversation(
     conversationId: string,
     signal?: AbortSignal,
   ): Promise<Record<string, unknown>> {
     const seg = escapeSegment(conversationId, 'conversationId');
     return this.requestJson<Record<string, unknown>>('POST', `/api/conversations/${seg}/undo`, {
+      body: {},
       signal,
     });
   }
 
+  /** Reapplies the most recently undone file step (`POST /api/conversations/{id}/redo`). */
   async redoConversation(
     conversationId: string,
     signal?: AbortSignal,
   ): Promise<Record<string, unknown>> {
     const seg = escapeSegment(conversationId, 'conversationId');
     return this.requestJson<Record<string, unknown>>('POST', `/api/conversations/${seg}/redo`, {
+      body: {},
       signal,
     });
   }
 
-  async forkConversation(
-    conversationId: string,
-    opts: { title?: string; messageId?: number } = {},
-    signal?: AbortSignal,
-  ): Promise<Conversation> {
+  /** Forks a git-backed conversation into an isolated worktree (`POST /api/conversations/{id}/fork`). */
+  async forkConversation(conversationId: string, signal?: AbortSignal): Promise<Conversation> {
     const seg = escapeSegment(conversationId, 'conversationId');
-    const body: Record<string, unknown> = {};
-    if (opts.title) body.title = opts.title;
-    if (opts.messageId && opts.messageId > 0) body.message_id = opts.messageId;
-    return this.requestJson<Conversation>('POST', `/api/conversations/${seg}/fork`, {
-      body,
-      signal,
-    });
+    return this.requestJson<Conversation>('POST', `/api/conversations/${seg}/fork`, { signal });
   }
 
+  /**
+   * Appends a user message to a conversation and starts an agent run (`POST /api/conversations/{id}/messages`).
+   * Returns the created `run_id`.
+   */
   async sendMessage(
     conversationId: string,
+    agentId: string,
     content: string,
     attachmentIds?: string[],
     signal?: AbortSignal,
-  ): Promise<{ id: number }> {
+  ): Promise<string> {
     const seg = escapeSegment(conversationId, 'conversationId');
-    const body: Record<string, unknown> = { content };
+    const body: Record<string, unknown> = { agent_id: agentId, content };
     if (attachmentIds && attachmentIds.length > 0) {
       body.attachment_ids = attachmentIds;
     }
-    return this.requestJson<{ id: number }>('POST', `/api/conversations/${seg}/messages`, {
-      body,
-      signal,
-    });
+    const data = await this.requestJson<{ run_id?: string }>(
+      'POST',
+      `/api/conversations/${seg}/messages`,
+      { body, signal },
+    );
+    const runId = data?.run_id ?? '';
+    if (!runId) {
+      throw new ProrootsError('proroots: message accepted but server returned no run_id');
+    }
+    return runId;
   }
 
+  /** Uploads a file attachment via `POST /api/conversations/{id}/attachments` and returns its attachment ID. */
   async uploadAttachment(
     conversationId: string,
     filename: string,
     data: Uint8Array | Buffer | Blob,
     contentType = 'application/octet-stream',
     signal?: AbortSignal,
-  ): Promise<Record<string, unknown>> {
+  ): Promise<string> {
     this.checkTransportSecurity();
     const seg = escapeSegment(conversationId, 'conversationId');
     const path = `/api/conversations/${seg}/attachments`;
@@ -454,39 +504,47 @@ export class ProrootsClient {
       const detail = (await res.text().catch(() => '')).trim().slice(0, 4096);
       throw new ProrootsAPIError('POST', path, res.status, detail);
     }
-    return (await res.json()) as Record<string, unknown>;
+    const out = (await res.json()) as { id?: string };
+    return out.id ?? '';
   }
 
+  /** Lists available slash commands (`GET /api/commands`). */
   async listCommands(
-    conversationId: string,
+    conversationId = '',
     signal?: AbortSignal,
   ): Promise<Record<string, unknown>[]> {
-    const seg = escapeSegment(conversationId, 'conversationId');
-    return this.requestJson<Record<string, unknown>[]>(
-      'GET',
-      `/api/conversations/${seg}/commands`,
-      { signal },
+    const qs = conversationId
+      ? `?${new URLSearchParams({ conversation_id: conversationId }).toString()}`
+      : '';
+    return (
+      (await this.requestJson<Record<string, unknown>[] | null>('GET', `/api/commands${qs}`, {
+        signal,
+      })) ?? []
     );
   }
 
+  /** Invokes a slash command (`POST /api/conversations/{id}/commands`) and returns any started `run_id`. */
   async runSlashCommand(
     conversationId: string,
-    command: string,
+    name: string,
+    argument = '',
     signal?: AbortSignal,
-  ): Promise<Record<string, unknown>> {
+  ): Promise<string> {
     const seg = escapeSegment(conversationId, 'conversationId');
-    return this.requestJson<Record<string, unknown>>(
+    const out = await this.requestJson<{ run_id?: string }>(
       'POST',
       `/api/conversations/${seg}/commands`,
       {
-        body: { command },
+        body: { name, argument },
         signal,
       },
     );
+    return out?.run_id ?? '';
   }
 
   // --- Client-contributed tools ---
 
+  /** Registers conversation-scoped client tools executed inside this Node.js process. */
   async declareClientTools(
     conversationId: string,
     tools: ClientToolDef[],
@@ -500,6 +558,7 @@ export class ProrootsClient {
     });
   }
 
+  /** Unregisters all client tools previously declared on `conversationId`. */
   async clearClientTools(conversationId: string, signal?: AbortSignal): Promise<void> {
     const seg = escapeSegment(conversationId, 'conversationId');
     await this.requestJson<void>('DELETE', `/api/conversations/${seg}/client-tools`, {
@@ -508,6 +567,7 @@ export class ProrootsClient {
     });
   }
 
+  /** Delivers the output or error of a `client_tool_request` back to an active run. */
   async resolveClientTool(
     runId: string,
     requestId: string,
@@ -516,11 +576,8 @@ export class ProrootsClient {
     signal?: AbortSignal,
   ): Promise<void> {
     const seg = escapeSegment(runId, 'runId');
-    const body: Record<string, string> = { request_id: requestId };
-    if (output) body.output = output;
-    if (error) body.error = error;
     await this.requestJson<void>('POST', `/api/runs/${seg}/client-tool-result`, {
-      body,
+      body: { request_id: requestId, output, error },
       signal,
       expectVoid: true,
     });
@@ -528,47 +585,45 @@ export class ProrootsClient {
 
   // --- Runs & Live Streaming ---
 
+  /** Triggers a one-shot unattended run via `POST /api/agents/{id}/run` and returns its `run_id`. */
   async runAgent(
     agentId: string,
-    opts: RunAgentOptions = {},
+    prompt: string,
+    conversationId = '',
     signal?: AbortSignal,
-  ): Promise<{ run_id: string }> {
+  ): Promise<string> {
     const seg = escapeSegment(agentId, 'agentId');
-    const body: Record<string, unknown> = {};
-    if (opts.conversationId) body.conversation_id = opts.conversationId;
-    if (opts.input) body.input = opts.input;
-    if (opts.attachmentIds && opts.attachmentIds.length > 0) {
-      body.attachment_ids = opts.attachmentIds;
-    }
-    if (opts.messageId && opts.messageId > 0) body.message_id = opts.messageId;
-    return this.requestJson<{ run_id: string }>('POST', `/api/agents/${seg}/run`, {
-      body,
+    const qs = conversationId
+      ? `?${new URLSearchParams({ conversation_id: conversationId }).toString()}`
+      : '';
+    const data = await this.requestJson<{ run_id?: string }>('POST', `/api/agents/${seg}/run${qs}`, {
+      rawBody: prompt,
+      contentType: 'text/plain; charset=utf-8',
       signal,
     });
+    return data?.run_id ?? '';
   }
 
+  /** Fetches run metadata (`GET /api/runs/{id}`). */
   async getRun(runId: string, signal?: AbortSignal): Promise<RunRecord> {
     const seg = escapeSegment(runId, 'runId');
     return this.requestJson<RunRecord>('GET', `/api/runs/${seg}`, { signal });
   }
 
-  async listRuns(
-    opts: { agentId?: string; status?: string; limit?: number } = {},
-    signal?: AbortSignal,
-  ): Promise<RunRecord[]> {
-    const params = new URLSearchParams();
-    if (opts.agentId) params.set('agent_id', opts.agentId);
-    if (opts.status) params.set('status', opts.status);
-    if (opts.limit && opts.limit > 0) params.set('limit', String(opts.limit));
-    const qs = params.toString();
-    return this.requestJson<RunRecord[]>('GET', `/api/runs${qs ? `?${qs}` : ''}`, { signal });
+  /** Lists recent runs (`GET /api/runs`). */
+  async listRuns(signal?: AbortSignal): Promise<RunRecord[]> {
+    return (await this.requestJson<RunRecord[] | null>('GET', '/api/runs', { signal })) ?? [];
   }
 
+  /** Fetches persisted run events (`GET /api/runs/{id}/events`). */
   async getRunEvents(runId: string, signal?: AbortSignal): Promise<RunEvent[]> {
     const seg = escapeSegment(runId, 'runId');
-    return this.requestJson<RunEvent[]>('GET', `/api/runs/${seg}/events`, { signal });
+    return (
+      (await this.requestJson<RunEvent[] | null>('GET', `/api/runs/${seg}/events`, { signal })) ?? []
+    );
   }
 
+  /** Requests cancellation of an in-flight run (`POST /api/runs/{id}/cancel`). */
   async cancelRun(runId: string, signal?: AbortSignal): Promise<void> {
     const seg = escapeSegment(runId, 'runId');
     await this.requestJson<void>('POST', `/api/runs/${seg}/cancel`, {
@@ -577,6 +632,10 @@ export class ProrootsClient {
     });
   }
 
+  /**
+   * Resolves a pending `approval_request` (`POST /api/runs/{id}/approve`).
+   * `scope` may be `""` (one-shot), `"site"`, or `"session"`.
+   */
   async approveToolCall(
     runId: string,
     approvalId: string,
@@ -594,6 +653,7 @@ export class ProrootsClient {
     });
   }
 
+  /** Answers a pending `question_request` (`POST /api/runs/{id}/answer-question`). */
   async answerQuestion(
     runId: string,
     questionId: string,
@@ -608,6 +668,7 @@ export class ProrootsClient {
     });
   }
 
+  /** Streams live {@link RunEvent}s over WebSocket until `run_completed` / `run_failed` or socket close. */
   async *streamRun(runId: string, signal?: AbortSignal): AsyncGenerator<RunEvent, void, void> {
     this.checkTransportSecurity();
     const seg = escapeSegment(runId, 'runId');
@@ -706,27 +767,24 @@ export class ProrootsClient {
     }
   }
 
+  /**
+   * High-level agentic turn orchestrator: appends the user message, streams live
+   * WebSocket events, executes registered `toolHandlers`, resolves approvals and
+   * questions, and returns the accumulated {@link TurnResult}.
+   */
   async runTurn(options: TurnOptions): Promise<TurnResult> {
-    const msg = await this.sendMessage(
+    const runId = await this.sendMessage(
       options.conversationId,
+      options.agentId,
       options.content,
       options.attachmentIds,
-      options.signal,
-    );
-    const { run_id: runId } = await this.runAgent(
-      options.agentId,
-      {
-        conversationId: options.conversationId,
-        attachmentIds: options.attachmentIds,
-        messageId: msg.id,
-      },
       options.signal,
     );
 
     const textParts: string[] = [];
     const thinkingParts: string[] = [];
     const events: RunEvent[] = [];
-    let status: TurnResult['status'] = 'completed';
+    let status: TurnResult['status'] = 'cancelled';
     let errorMsg = '';
     let promptTokens = 0;
     let completionTokens = 0;
@@ -844,15 +902,22 @@ export class ProrootsClient {
 
   // --- Multi-step Automations ---
 
+  /** Lists all automations (`GET /api/automations`). */
   async listAutomations(signal?: AbortSignal): Promise<Record<string, unknown>[]> {
-    return this.requestJson<Record<string, unknown>[]>('GET', '/api/automations', { signal });
+    return (
+      (await this.requestJson<Record<string, unknown>[] | null>('GET', '/api/automations', {
+        signal,
+      })) ?? []
+    );
   }
 
+  /** Fetches a single automation definition (`GET /api/automations/{id}`). */
   async getAutomation(id: string, signal?: AbortSignal): Promise<Record<string, unknown>> {
     const seg = escapeSegment(id, 'automationId');
     return this.requestJson<Record<string, unknown>>('GET', `/api/automations/${seg}`, { signal });
   }
 
+  /** Creates a new automation (`POST /api/automations`). */
   async createAutomation(
     payload: Record<string, unknown>,
     signal?: AbortSignal,
@@ -863,6 +928,7 @@ export class ProrootsClient {
     });
   }
 
+  /** Updates an existing automation (`PUT /api/automations/{id}`). */
   async updateAutomation(
     id: string,
     payload: Record<string, unknown>,
@@ -875,6 +941,7 @@ export class ProrootsClient {
     });
   }
 
+  /** Deletes an automation (`DELETE /api/automations/{id}`). */
   async deleteAutomation(id: string, signal?: AbortSignal): Promise<void> {
     const seg = escapeSegment(id, 'automationId');
     await this.requestJson<void>('DELETE', `/api/automations/${seg}`, {
@@ -883,6 +950,7 @@ export class ProrootsClient {
     });
   }
 
+  /** Publishes an automation's draft (`POST /api/automations/{id}/publish`). */
   async publishAutomation(id: string, signal?: AbortSignal): Promise<Record<string, unknown>> {
     const seg = escapeSegment(id, 'automationId');
     return this.requestJson<Record<string, unknown>>('POST', `/api/automations/${seg}/publish`, {
@@ -890,6 +958,7 @@ export class ProrootsClient {
     });
   }
 
+  /** Starts an automation run (`POST /api/automations/{id}/run`). */
   async runAutomation(
     id: string,
     opts: RunAutomationOptions = {},
@@ -906,6 +975,7 @@ export class ProrootsClient {
     });
   }
 
+  /** Lists runs for an automation (`GET /api/automations/{id}/runs`). */
   async listAutomationRuns(
     id: string,
     opts: { status?: string; limit?: number } = {},
@@ -916,18 +986,22 @@ export class ProrootsClient {
     if (opts.status) params.set('status', opts.status);
     if (opts.limit && opts.limit > 0) params.set('limit', String(opts.limit));
     const qs = params.toString();
-    return this.requestJson<AutomationRun[]>(
-      'GET',
-      `/api/automations/${seg}/runs${qs ? `?${qs}` : ''}`,
-      { signal },
+    return (
+      (await this.requestJson<AutomationRun[] | null>(
+        'GET',
+        `/api/automations/${seg}/runs${qs ? `?${qs}` : ''}`,
+        { signal },
+      )) ?? []
     );
   }
 
+  /** Fetches an automation run and its step records (`GET /api/automation-runs/{runId}`). */
   async getAutomationRun(runId: string, signal?: AbortSignal): Promise<AutomationRunDetail> {
     const seg = escapeSegment(runId, 'runId');
     return this.requestJson<AutomationRunDetail>('GET', `/api/automation-runs/${seg}`, { signal });
   }
 
+  /** Cancels a running automation (`POST /api/automation-runs/{runId}/cancel`). */
   async cancelAutomationRun(runId: string, signal?: AbortSignal): Promise<void> {
     const seg = escapeSegment(runId, 'runId');
     await this.requestJson<void>('POST', `/api/automation-runs/${seg}/cancel`, {
@@ -936,6 +1010,7 @@ export class ProrootsClient {
     });
   }
 
+  /** Approves a paused approval step (`POST /api/automation-runs/{runId}/approve`). */
   async approveAutomationRun(
     runId: string,
     note = '',
@@ -948,6 +1023,7 @@ export class ProrootsClient {
     });
   }
 
+  /** Rejects a paused approval step (`POST /api/automation-runs/{runId}/reject`). */
   async rejectAutomationRun(
     runId: string,
     note = '',
@@ -960,6 +1036,10 @@ export class ProrootsClient {
     });
   }
 
+  /**
+   * Fires `POST /api/hooks/automation/{id}`, signing the raw JSON body with
+   * `X-Proroots-Signature: sha256=<hex>` when `webhookSecret` is non-empty.
+   */
   async triggerAutomationWebhook(
     id: string,
     payload: unknown,
@@ -981,6 +1061,7 @@ export class ProrootsClient {
     });
   }
 
+  /** Streams live SSE {@link AutomationEvent}s from `GET /api/automation-runs/{runId}/events` until `run_finished`. */
   async *streamAutomationRun(
     runId: string,
     signal?: AbortSignal,
@@ -1047,6 +1128,7 @@ export class ProrootsClient {
 
   // --- Recall & Team ---
 
+  /** Searches cross-session recall memory (`GET /api/recall?q=...`). */
   async searchRecall(
     query: string,
     limit = 0,
@@ -1054,19 +1136,30 @@ export class ProrootsClient {
   ): Promise<Record<string, unknown>[]> {
     const params = new URLSearchParams({ q: query });
     if (limit > 0) params.set('limit', String(limit));
-    return this.requestJson<Record<string, unknown>[]>('GET', `/api/recall?${params.toString()}`, {
-      signal,
-    });
+    return (
+      (await this.requestJson<Record<string, unknown>[] | null>(
+        'GET',
+        `/api/recall?${params.toString()}`,
+        { signal },
+      )) ?? []
+    );
   }
 
+  /** Fetches the Proroots team overview (`GET /api/team`). */
   async listTeam(signal?: AbortSignal): Promise<Record<string, unknown>> {
     return this.requestJson<Record<string, unknown>>('GET', '/api/team', { signal });
   }
 
+  /** Lists team channels (`GET /api/team/channels`). */
   async listChannels(signal?: AbortSignal): Promise<Record<string, unknown>[]> {
-    return this.requestJson<Record<string, unknown>[]>('GET', '/api/team/channels', { signal });
+    return (
+      (await this.requestJson<Record<string, unknown>[] | null>('GET', '/api/team/channels', {
+        signal,
+      })) ?? []
+    );
   }
 
+  /** Posts a message to a team channel (`POST /api/team/channels/{id}/messages`). */
   async sendChannelMessage(
     channelId: string,
     content: string,

@@ -1,7 +1,6 @@
 export {
   ProrootsClient,
   type ClientOptions,
-  type RunAgentOptions,
   type RunAutomationOptions,
 } from './client.js';
 export {

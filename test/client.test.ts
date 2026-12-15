@@ -81,6 +81,12 @@ test('runTurn with client tools, scoped approvals, questions, webhook HMAC, and 
       res.end(JSON.stringify({ id: 'conv-ts', title: 'TS Test' }));
       return;
     }
+    if (method === 'PATCH' && url.pathname === '/api/conversations/conv-ts/tool-mode') {
+      captured.toolMode = JSON.parse(rawBody);
+      res.writeHead(204);
+      res.end();
+      return;
+    }
     if (method === 'POST' && url.pathname === '/api/conversations/conv-ts/client-tools') {
       captured.declaredTools = JSON.parse(rawBody);
       res.writeHead(204);
@@ -88,11 +94,7 @@ test('runTurn with client tools, scoped approvals, questions, webhook HMAC, and 
       return;
     }
     if (method === 'POST' && url.pathname === '/api/conversations/conv-ts/messages') {
-      res.writeHead(201, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ id: 7 }));
-      return;
-    }
-    if (method === 'POST' && url.pathname === '/api/agents/crew-general/run') {
+      captured.sentMessage = JSON.parse(rawBody);
       res.writeHead(202, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ run_id: 'run-ts' }));
       return;
@@ -212,6 +214,7 @@ test('runTurn with client tools, scoped approvals, questions, webhook HMAC, and 
     );
 
     const conv = await client.createConversation('TS Test');
+    await client.setConversationToolMode(conv.id, 'ask');
     await client.declareClientTools(conv.id, [
       { name: 'double_num', description: 'Double a number', schema: { type: 'object' } },
     ]);
@@ -245,7 +248,9 @@ test('runTurn with client tools, scoped approvals, questions, webhook HMAC, and 
     assert.deepEqual(sseTypes, ['snapshot', 'run_finished']);
 
     assert.equal(captured.wsAuth, 'Bearer tok-ts');
-    assert.deepEqual(captured.toolResult, { request_id: 'req-1', output: '42' });
+    assert.deepEqual(captured.toolMode, { tool_mode: 'ask' });
+    assert.deepEqual(captured.sentMessage, { agent_id: 'crew-general', content: 'Double 21' });
+    assert.deepEqual(captured.toolResult, { request_id: 'req-1', output: '42', error: '' });
     assert.deepEqual(captured.approval, {
       approval_id: 'appr-1',
       allowed: true,
