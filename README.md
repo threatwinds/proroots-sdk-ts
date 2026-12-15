@@ -12,12 +12,12 @@ Thin, dependency-light TypeScript/Node.js SDK for building agentic workflows on 
 
 Requires Node.js `>= 20`.
 
-Install directly from GitHub (`v0.1.1`):
+Install directly from GitHub (`v0.2.0`):
 
 ```bash
-npm install github:threatwinds/proroots-sdk-ts#v0.1.1
+npm install github:threatwinds/proroots-sdk-ts#v0.2.0
 # or
-pnpm add github:threatwinds/proroots-sdk-ts#v0.1.1
+pnpm add github:threatwinds/proroots-sdk-ts#v0.2.0
 ```
 
 *(Once published to npm: `npm install @threatwinds/proroots`.)*
@@ -96,6 +96,7 @@ Every example under `examples/` is type-checked in CI (`pnpm check:examples`). B
 | [03_fork_parallel_branches.ts](examples/03_fork_parallel_branches.ts) | Forking a git-backed conversation (`forkConversation`) into parallel `Promise.all` branches | `WORKSPACE_CWD=/path/to/repo node examples/03_fork_parallel_branches.ts` |
 | [04_automations_webhook_sse.ts](examples/04_automations_webhook_sse.ts) | HMAC-SHA256 webhook trigger (`triggerAutomationWebhook`), live SSE stream, and approval gate | `AUTOMATION_ID=my-flow node examples/04_automations_webhook_sse.ts` |
 | [05_recall_and_team_channels.ts](examples/05_recall_and_team_channels.ts) | Cross-session `searchRecall`, listing channels, and posting to a team channel | `node examples/05_recall_and_team_channels.ts` |
+| [06_structured_hooks_and_spawn.ts](examples/06_structured_hooks_and_spawn.ts) | `connectOrSpawn`, `defineTool` (JSON Schema / Zod), `outputSchema`, `onPreToolUse`/`onPostToolUse` hooks, and `maxCostUsd` | `node examples/06_structured_hooks_and_spawn.ts` |
 
 ## API Reference
 
@@ -113,10 +114,12 @@ Every example under `examples/` is type-checked in CI (`pnpm check:examples`). B
 - `uploadAttachment(convId, filename, data, contentType?, signal?)` / `sendMessage(convId, agentId, content, attachmentIds?, signal?)`
 - `listCommands(convId?, signal?)` / `runSlashCommand(convId, name, argument?, signal?)`
 
-### Client-Contributed Tools
-- `declareClientTools(convId, tools, signal?)` — register conversation-scoped client tools.
-- `resolveClientTool(runId, requestId, output?, error?, signal?)` — manual resolution when consuming `streamRun` directly (`runTurn` handles this automatically).
-- `clearClientTools(convId, signal?)` — clean up declared tools on exit.
+### Typed Tools, Zod Schemas, Structured Outputs, Hooks & Managed Server
+- `defineTool({ name, description, schema, handler })` accepts either plain JSON Schema **or any Zod v3/v4 schema** (zero runtime dependency on `zod`, with automatic `safeParse` input validation!) and passes straight into `client.runTurn({ tools: [...] })` with automatic declaration and cleanup.
+- `outputSchema` on `runTurn<T>()` accepts a JSON Schema object or Zod schema and returns validated `turn.structuredOutput` (typed as `T`).
+- `onPreToolUse` / `onPostToolUse` intercept tools synchronously via `{ action: 'allow' | 'deny' | 'modify', reason, updatedInput, updatedOutput, injectContext }`.
+- Inline per-turn overrides on `runTurn()` & `sendMessage()`: `systemPrompt`, `modelRef`, `allowedTools`, `maxTurns`, `maxCostUsd` (with `turn.costUsd` & `turn.turns` reported on completion).
+- `await connectOrSpawn()` attaches to a running `proroots` server or spawns a local subprocess on a free loopback port (supports both `await client.close()` and `await using client = await connectOrSpawn()`).
 
 ### Runs, Approvals & Streaming
 - `runTurn(TurnOptions)` — high-level orchestrator with `AbortSignal` support (automatically calls `cancelRun` on abort).
@@ -138,8 +141,9 @@ Every example under `examples/` is type-checked in CI (`pnpm check:examples`). B
 | `question_request` | Waiting for `answerQuestion` (`question_id`, `content`, `input`) |
 | `question_answered` | Question resolved (`question_id`) |
 | `client_tool_request` | Waiting for `resolveClientTool` (`approval_id` = request ID, `tool`, `input`) |
+| `hook_request` | Waiting for `resolveClientHook` (`hook_id`, `hook_event`: `pre_tool_use` / `post_tool_use`, `tool`, `input`, `output`) |
 | `delegate_started` / `delegate_completed` / `delegate_failed` | Sub-agent delegation lifecycle (`delegation_id`, `agent`) |
-| `run_completed` | Terminal success (`prompt_tokens`, `completion_tokens`, `total_tokens`, `duration_ms`) |
+| `run_completed` | Terminal success (`prompt_tokens`, `completion_tokens`, `total_tokens`, `cost_usd`, `turns`, `structured_output`, `duration_ms`) |
 | `run_failed` | Terminal failure or cancellation (`error`, `duration_ms`) |
 
 ### Automations, Recall & Team Channels

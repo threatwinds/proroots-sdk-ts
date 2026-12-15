@@ -2,6 +2,7 @@ import { createHmac } from 'node:crypto';
 import { isIP } from 'node:net';
 import WebSocket from 'ws';
 
+import { parseStructuredOutput, schemaFromZod } from './schema.js';
 import {
   API_CONTRACT,
   DEFAULT_BASE_URL,
@@ -15,9 +16,12 @@ import {
   type ClientToolDef,
   type Conversation,
   type ConversationList,
+  type HookDecision,
   type RunEvent,
   type RunRecord,
+  type SendMessageOptions,
   type ServerConfig,
+  type ToolHandler,
   type TurnOptions,
   type TurnResult,
 } from './types.js';
@@ -451,7 +455,8 @@ export class ProrootsClient {
 
   /**
    * Appends a user message to a conversation and starts an agent run (`POST /api/conversations/{id}/messages`).
-   * Returns the created `run_id`.
+   * Accepts optional per-turn overrides (output schema, system prompt, model ref, allowed tools,
+   * turn/cost caps, and client hooks). Returns the created `run_id`.
    */
   async sendMessage(
     conversationId: string,
@@ -459,11 +464,33 @@ export class ProrootsClient {
     content: string,
     attachmentIds?: string[],
     signal?: AbortSignal,
+    options?: SendMessageOptions,
   ): Promise<string> {
     const seg = escapeSegment(conversationId, 'conversationId');
     const body: Record<string, unknown> = { agent_id: agentId, content };
     if (attachmentIds && attachmentIds.length > 0) {
       body.attachment_ids = attachmentIds;
+    }
+    if (options?.outputSchema) {
+      body.output_schema = schemaFromZod(options.outputSchema);
+    }
+    if (options?.systemPrompt) {
+      body.system_prompt = options.systemPrompt;
+    }
+    if (options?.modelRef) {
+      body.model_ref = options.modelRef;
+    }
+    if (options?.allowedTools !== undefined) {
+      body.allowed_tools = options.allowedTools;
+    }
+    if (options?.maxTurns && options.maxTurns > 0) {
+      body.max_turns = options.maxTurns;
+    }
+    if (options?.maxCostUsd && options.maxCostUsd > 0) {
+      body.max_cost_usd = options.maxCostUsd;
+    }
+    if (options?.clientHooks && options.clientHooks.length > 0) {
+      body.client_hooks = options.clientHooks;
     }
     const data = await this.requestJson<{ run_id?: string }>(
       'POST',
@@ -578,6 +605,29 @@ export class ProrootsClient {
     const seg = escapeSegment(runId, 'runId');
     await this.requestJson<void>('POST', `/api/runs/${seg}/client-tool-result`, {
       body: { request_id: requestId, output, error },
+      signal,
+      expectVoid: true,
+    });
+  }
+
+  /** Delivers a synchronous `pre_tool_use` or `post_tool_use` hook decision (`POST /api/runs/{id}/hook-result`). */
+  async resolveClientHook(
+    runId: string,
+    hookId: string,
+    decision: HookDecision,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const seg = escapeSegment(runId, 'runId');
+    const body: Record<string, unknown> = {
+      hook_id: hookId,
+      action: decision.action ?? 'allow',
+    };
+    if (decision.reason) body.reason = decision.reason;
+    if (decision.updatedInput !== undefined) body.updated_input = decision.updatedInput;
+    if (decision.updatedOutput !== undefined) body.updated_output = decision.updatedOutput;
+    if (decision.injectContext) body.inject_context = decision.injectContext;
+    await this.requestJson<void>('POST', `/api/runs/${seg}/hook-result`, {
+      body,
       signal,
       expectVoid: true,
     });
@@ -768,136 +818,197 @@ export class ProrootsClient {
   }
 
   /**
-   * High-level agentic turn orchestrator: appends the user message, streams live
-   * WebSocket events, executes registered `toolHandlers`, resolves approvals and
-   * questions, and returns the accumulated {@link TurnResult}.
+   * High-level agentic turn orchestrator: optionally registers `tools` (from {@link defineTool}),
+   * appends the user message with per-turn overrides, streams live WebSocket events, executes
+   * client tools, deterministic Pre/PostToolUse hooks, approvals, and questions, and returns the
+   * accumulated {@link TurnResult}.
    */
-  async runTurn(options: TurnOptions): Promise<TurnResult> {
-    const runId = await this.sendMessage(
-      options.conversationId,
-      options.agentId,
-      options.content,
-      options.attachmentIds,
-      options.signal,
-    );
-
-    const textParts: string[] = [];
-    const thinkingParts: string[] = [];
-    const events: RunEvent[] = [];
-    let status: TurnResult['status'] = 'cancelled';
-    let errorMsg = '';
-    let promptTokens = 0;
-    let completionTokens = 0;
-    let totalTokens = 0;
-    let durationMs = 0;
-
-    const handleAbort = () => {
-      void this.cancelRun(runId).catch(() => undefined);
-    };
-    if (options.signal) {
-      options.signal.addEventListener('abort', handleAbort, { once: true });
+  async runTurn<T = unknown>(options: TurnOptions<T>): Promise<TurnResult<T>> {
+    const handlers: Record<string, ToolHandler> = { ...(options.toolHandlers ?? {}) };
+    let declaredAuto = false;
+    if (options.tools && options.tools.length > 0) {
+      await this.declareClientTools(
+        options.conversationId,
+        options.tools.map((t) => t.definition),
+        options.signal,
+      );
+      declaredAuto = true;
+      for (const t of options.tools) {
+        handlers[t.definition.name] = t.handler;
+      }
     }
+
+    const clientHooks: ('pre_tool_use' | 'post_tool_use')[] = [];
+    if (options.onPreToolUse) clientHooks.push('pre_tool_use');
+    if (options.onPostToolUse) clientHooks.push('post_tool_use');
 
     try {
-      for await (const ev of this.streamRun(runId, options.signal)) {
-        events.push(ev);
-        if (options.onEvent) {
-          await options.onEvent(ev);
-        }
+      const runId = await this.sendMessage(
+        options.conversationId,
+        options.agentId,
+        options.content,
+        options.attachmentIds,
+        options.signal,
+        {
+          outputSchema: options.outputSchema,
+          systemPrompt: options.systemPrompt,
+          modelRef: options.modelRef,
+          allowedTools: options.allowedTools,
+          maxTurns: options.maxTurns,
+          maxCostUsd: options.maxCostUsd,
+          clientHooks: clientHooks.length > 0 ? clientHooks : undefined,
+        },
+      );
 
-        switch (ev.type) {
-          case 'model_chunk':
-            if (ev.content) textParts.push(ev.content);
-            break;
-          case 'thinking_chunk':
-            if (ev.content) thinkingParts.push(ev.content);
-            break;
-          case 'client_tool_request': {
-            const reqId = ev.approval_id ?? '';
-            const toolName = ev.tool ?? '';
-            const handler = options.toolHandlers?.[toolName];
-            if (!handler) {
-              await this.resolveClientTool(
+      const textParts: string[] = [];
+      const thinkingParts: string[] = [];
+      const events: RunEvent[] = [];
+      let status: TurnResult<T>['status'] = 'cancelled';
+      let errorMsg = '';
+      let promptTokens = 0;
+      let completionTokens = 0;
+      let totalTokens = 0;
+      let costUsd = 0;
+      let turns = 0;
+      let durationMs = 0;
+      let structuredOutput: T | undefined;
+
+      const handleAbort = () => {
+        void this.cancelRun(runId).catch(() => undefined);
+      };
+      if (options.signal) {
+        options.signal.addEventListener('abort', handleAbort, { once: true });
+      }
+
+      try {
+        for await (const ev of this.streamRun(runId, options.signal)) {
+          events.push(ev);
+          if (options.onEvent) {
+            await options.onEvent(ev);
+          }
+
+          switch (ev.type) {
+            case 'model_chunk':
+              if (ev.content) textParts.push(ev.content);
+              break;
+            case 'thinking_chunk':
+              if (ev.content) thinkingParts.push(ev.content);
+              break;
+            case 'client_tool_request': {
+              const reqId = ev.approval_id ?? '';
+              const toolName = ev.tool ?? '';
+              const handler = handlers[toolName];
+              if (!handler) {
+                await this.resolveClientTool(
+                  runId,
+                  reqId,
+                  '',
+                  `no client handler registered for tool ${toolName}`,
+                  options.signal,
+                );
+              } else {
+                const inputObj =
+                  ev.input && typeof ev.input === 'object' && !Array.isArray(ev.input)
+                    ? (ev.input as Record<string, unknown>)
+                    : {};
+                try {
+                  const out = await handler(inputObj);
+                  await this.resolveClientTool(runId, reqId, String(out), '', options.signal);
+                } catch (err) {
+                  const msgText = err instanceof Error ? err.message : String(err);
+                  await this.resolveClientTool(runId, reqId, '', msgText, options.signal);
+                }
+              }
+              break;
+            }
+            case 'hook_request': {
+              const hookId = ev.hook_id ?? '';
+              let dec: HookDecision = { action: 'allow' };
+              try {
+                if (ev.hook_event === 'pre_tool_use' && options.onPreToolUse) {
+                  dec = await options.onPreToolUse(ev);
+                } else if (ev.hook_event === 'post_tool_use' && options.onPostToolUse) {
+                  dec = await options.onPostToolUse(ev);
+                }
+              } catch (err) {
+                dec = { action: 'deny', reason: err instanceof Error ? err.message : String(err) };
+              }
+              await this.resolveClientHook(runId, hookId, dec, options.signal);
+              break;
+            }
+            case 'approval_request': {
+              const approvalId = ev.approval_id ?? '';
+              let decision: ApprovalDecision = { allowed: false, scope: '' };
+              if (options.onApproval) {
+                const raw = await options.onApproval(ev);
+                decision = typeof raw === 'boolean' ? { allowed: raw, scope: '' } : raw;
+              }
+              await this.approveToolCall(
                 runId,
-                reqId,
-                '',
-                `no client handler registered for tool ${toolName}`,
+                approvalId,
+                decision.allowed,
+                decision.scope ?? '',
                 options.signal,
               );
-            } else {
-              const inputObj =
-                ev.input && typeof ev.input === 'object' && !Array.isArray(ev.input)
-                  ? (ev.input as Record<string, unknown>)
-                  : {};
-              try {
-                const out = await handler(inputObj);
-                await this.resolveClientTool(runId, reqId, String(out), '', options.signal);
-              } catch (err) {
-                const msgText = err instanceof Error ? err.message : String(err);
-                await this.resolveClientTool(runId, reqId, '', msgText, options.signal);
-              }
+              break;
             }
-            break;
-          }
-          case 'approval_request': {
-            const approvalId = ev.approval_id ?? '';
-            let decision: ApprovalDecision = { allowed: false, scope: '' };
-            if (options.onApproval) {
-              const raw = await options.onApproval(ev);
-              decision = typeof raw === 'boolean' ? { allowed: raw, scope: '' } : raw;
+            case 'question_request': {
+              const questionId = ev.question_id ?? '';
+              const answer = options.onQuestion ? await options.onQuestion(ev) : '';
+              await this.answerQuestion(runId, questionId, String(answer), options.signal);
+              break;
             }
-            await this.approveToolCall(
-              runId,
-              approvalId,
-              decision.allowed,
-              decision.scope ?? '',
-              options.signal,
-            );
-            break;
+            case 'run_completed':
+              status = 'completed';
+              promptTokens = ev.prompt_tokens ?? 0;
+              completionTokens = ev.completion_tokens ?? 0;
+              totalTokens = ev.total_tokens ?? 0;
+              costUsd = ev.cost_usd ?? 0;
+              turns = ev.turns ?? 0;
+              durationMs = ev.duration_ms ?? 0;
+              structuredOutput = parseStructuredOutput<T>(
+                ev.structured_output,
+                options.outputSchema,
+              );
+              break;
+            case 'run_failed':
+              errorMsg = ev.error ?? 'run failed';
+              status = errorMsg === 'cancelled by request' ? 'cancelled' : 'failed';
+              durationMs = ev.duration_ms ?? 0;
+              break;
           }
-          case 'question_request': {
-            const questionId = ev.question_id ?? '';
-            const answer = options.onQuestion ? await options.onQuestion(ev) : '';
-            await this.answerQuestion(runId, questionId, String(answer), options.signal);
-            break;
-          }
-          case 'run_completed':
-            status = 'completed';
-            promptTokens = ev.prompt_tokens ?? 0;
-            completionTokens = ev.completion_tokens ?? 0;
-            totalTokens = ev.total_tokens ?? 0;
-            durationMs = ev.duration_ms ?? 0;
-            break;
-          case 'run_failed':
-            errorMsg = ev.error ?? 'run failed';
-            status = errorMsg === 'cancelled by request' ? 'cancelled' : 'failed';
-            durationMs = ev.duration_ms ?? 0;
-            break;
+        }
+      } finally {
+        if (options.signal) {
+          options.signal.removeEventListener('abort', handleAbort);
         }
       }
+
+      if (options.signal?.aborted && status === 'completed') {
+        status = 'cancelled';
+        errorMsg = 'cancelled by request';
+      }
+
+      return {
+        runId,
+        status,
+        text: textParts.join(''),
+        thinking: thinkingParts.join(''),
+        structuredOutput,
+        error: errorMsg,
+        promptTokens,
+        completionTokens,
+        totalTokens,
+        costUsd,
+        turns,
+        durationMs,
+        events,
+      };
     } finally {
-      if (options.signal) {
-        options.signal.removeEventListener('abort', handleAbort);
+      if (declaredAuto) {
+        await this.clearClientTools(options.conversationId).catch(() => undefined);
       }
     }
-
-    if (options.signal?.aborted && status === 'completed') {
-      status = 'cancelled';
-      errorMsg = 'cancelled by request';
-    }
-
-    return {
-      runId,
-      status,
-      text: textParts.join(''),
-      thinking: thinkingParts.join(''),
-      error: errorMsg,
-      promptTokens,
-      completionTokens,
-      totalTokens,
-      durationMs,
-      events,
-    };
   }
 
   // --- Multi-step Automations ---

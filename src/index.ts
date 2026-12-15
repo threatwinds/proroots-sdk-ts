@@ -4,6 +4,17 @@ export {
   type RunAutomationOptions,
 } from './client.js';
 export {
+  defineTool,
+  parseStructuredOutput,
+  schemaFromZod,
+  type DefineToolOptions,
+} from './schema.js';
+export {
+  connectOrSpawn,
+  ManagedProrootsClient,
+  type SpawnOptions,
+} from './spawn.js';
+export {
   API_CONTRACT,
   DEFAULT_BASE_URL,
   ProrootsAPIError,
@@ -14,16 +25,21 @@ export {
   type AutomationEvent,
   type AutomationRun,
   type AutomationRunDetail,
+  type BoundTool,
   type ClientToolDef,
   type Conversation,
   type ConversationList,
   type ConversationMessage,
+  type HookDecision,
+  type HookHandler,
   type QuestionHandler,
   type RunEvent,
   type RunEventType,
   type RunRecord,
+  type SendMessageOptions,
   type ServerConfig,
   type ToolHandler,
   type TurnOptions,
   type TurnResult,
+  type ZodLikeSchema,
 } from './types.js';
