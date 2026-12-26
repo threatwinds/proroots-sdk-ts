@@ -12,12 +12,12 @@ Thin, dependency-light TypeScript/Node.js SDK for building agentic workflows on 
 
 Requires Node.js `>= 20`.
 
-Install directly from GitHub (`v0.2.0`):
+Install directly from GitHub (`v0.3.0`):
 
 ```bash
-npm install github:threatwinds/proroots-sdk-ts#v0.2.0
+npm install github:threatwinds/proroots-sdk-ts#v0.3.0
 # or
-pnpm add github:threatwinds/proroots-sdk-ts#v0.2.0
+pnpm add github:threatwinds/proroots-sdk-ts#v0.3.0
 ```
 
 *(Once published to npm: `npm install @threatwinds/proroots`.)*
@@ -28,8 +28,9 @@ pnpm add github:threatwinds/proroots-sdk-ts#v0.2.0
 
 | `ClientOptions` Field | Environment Variable | Default | Notes |
 |---|---|---|---|
-| `baseUrl` | `PROROOTS_URL` | `http://127.0.0.1:8080` | Trailing slash stripped automatically |
+| `baseUrl` | `PROROOTS_URL` | Live `runtime.json` discovery, then `http://127.0.0.1:8080` | Auto-discovers running desktop/headless Proroots dynamic loopback ports |
 | `authToken` | `PROROOTS_AUTH_TOKEN`, then `PROROOTS_API_KEY` | *(empty)* | Sent as `Authorization: Bearer <token>` on HTTP, WebSocket, and SSE |
+| `configDir` | `PROROOTS_CONFIG_DIR` | `~/.config/proroots` | Directory inspected by `discoverRuntimeUrl` / `readRuntimeUrlSync` for `runtime.json` |
 | `timeoutMs` | — | `30000` (30s) | Per-request JSON API timeout |
 | `uploadTimeoutMs` | — | `300000` (5m) | Multipart attachment upload timeout |
 
@@ -97,22 +98,37 @@ Every example under `examples/` is type-checked in CI (`pnpm check:examples`). B
 | [04_automations_webhook_sse.ts](examples/04_automations_webhook_sse.ts) | HMAC-SHA256 webhook trigger (`triggerAutomationWebhook`), live SSE stream, and approval gate | `AUTOMATION_ID=my-flow node examples/04_automations_webhook_sse.ts` |
 | [05_recall_and_team_channels.ts](examples/05_recall_and_team_channels.ts) | Cross-session `searchRecall`, listing channels, and posting to a team channel | `node examples/05_recall_and_team_channels.ts` |
 | [06_structured_hooks_and_spawn.ts](examples/06_structured_hooks_and_spawn.ts) | `connectOrSpawn`, `defineTool` (JSON Schema / Zod), `outputSchema`, `onPreToolUse`/`onPostToolUse` hooks, and `maxCostUsd` | `node examples/06_structured_hooks_and_spawn.ts` |
+| [07_stateful_tabs_and_crew.ts](examples/07_stateful_tabs_and_crew.ts) | `runtime.json` auto-discovery, `setConversationContextMode("stateful")`, Workspaces, 15-category Crew catalog, and Hybrid Knowledge Graph stats | `node examples/07_stateful_tabs_and_crew.ts` |
 
 ## API Reference
 
 ### Config, Models & Agents
+- `await discoverRuntimeUrl(configDir?)` / `readRuntimeUrlSync(configDir?)` — inspects `<configDir>/runtime.json` and verifies the local Proroots server is live.
 - `checkContract(signal?)` / `getConfig(signal?)` / `getVersion(signal?)` / `listModels(signal?)`
+- Built-in standard agent constants: `AGENT_GENERAL` (`"crew-general"`), `AGENT_PLAN` (`"plan"`), `AGENT_EXPLORE` (`"explore"`).
 - `listAgents(signal?)` / `getAgent(agentId, signal?)` / `createAgentYaml(agentId, yaml, signal?)` / `deleteAgent(agentId, signal?)` / `reloadAgents(signal?)`
 
-### Conversations & Workspace Control
-- `createConversation(title?, cwd?, signal?)` / `getConversation(id, signal?)` / `listConversations({ cwd, cursor }, signal?)` / `deleteConversation(id, signal?)`
-- `setConversationTitle(id, title, signal?)` / `setConversationCwd(id, cwd, signal?)`
+### Conversations & Stateful Workspace Tabs
+- `createConversation(title?, cwd?, signal?)` / `getConversation(id, signal?)` / `listConversations({ cwd, cursor }, signal?)` / `listConversationMessages(id, { limit, beforeId }, signal?)` / `deleteConversation(id, signal?)`
+- `setConversationTitle(id, title, signal?)` / `setConversationCwd(id, cwd, signal?)` / `setConversationWorkspace(id, workspaceId, signal?)`
+- `setConversationModel(id, modelRef, signal?)` / `setConversationAgent(id, agentId, signal?)`
 - `setConversationToolMode(id, mode, signal?)` — `"auto"` or `"ask"`
 - `setConversationReasoningEffort(id, effort, signal?)` — e.g. `"low"`, `"medium"`, `"high"`
 - `setConversationRunMode(id, runMode, signal?)` — `""` (workspace default), `"sandbox"`, or `"full"`
+- `setConversationContextMode(id, contextMode, signal?)` — `""` (instance default), `"classic"`, or `"stateful"`
+- `getConversationTabs(id, signal?)` / `getConversationTabContent(id, tabId, signal?)` / `updateConversationTabs(id, req, signal?)`
 - `compactConversation(id, signal?)` / `undoConversation(id, signal?)` / `redoConversation(id, signal?)` / `forkConversation(id, signal?)`
 - `uploadAttachment(convId, filename, data, contentType?, signal?)` / `sendMessage(convId, agentId, content, attachmentIds?, signal?)`
 - `listCommands(convId?, signal?)` / `runSlashCommand(convId, name, argument?, signal?)`
+
+### Workspaces, Team, Multi-Project Crew, Cognitive Memory & Workbenches
+- **Workspaces**: `listWorkspaces` / `getWorkspace` / `createWorkspace` / `updateWorkspace` / `deleteWorkspace`
+- **Team & Crew**: `listTeam` / `hireTeammate` / `cloneTeammate` / `getTeammate` / `updateTeammate` / `deleteTeammate` / `getCrewCatalog` / `provisionCrew` / `hireCrewTeammate`
+- **Channels, Work Orders & Peer Activity**: `listChannels` / `createChannel` / `getChannel` / `listChannelMessages` / `sendChannelMessage` / `setChannelWorkspace` / `addChannelMember` / `removeChannelMember` / `deleteChannel` / `listWorkOrders` / `listPeerThreads` / `getPeerThreadMessages`
+- **Cognitive Memory & Hybrid Knowledge Graph**: `getUserProfile` / `saveUserProfile` / `listMemories` / `createMemory` / `approveMemory` / `deleteMemory` / `listAgentMemories` / `createAgentMemory` / `searchRecall` / `searchKnowledge` / `getKnowledgeStats` / `getKnowledge` / `createKnowledge` / `deleteKnowledge` / `getKnowledgeGraph`
+- **Code Audit**: `startCodeAudit` / `listWorkspaceCodeAudits` / `listWorkspaceCodeAuditBranches` / `listCodeAudits` / `getCodeAudit` / `cancelCodeAudit` / `listCodeAuditFindings` / `triageCodeAuditFinding` / `remediateCodeAuditFindings`
+- **Reverse Lab**: `listSpecimens` / `ingestSpecimen` / `getSpecimen` / `deleteSpecimen` / `startSpecimenScan` / `getSpecimenScan`
+- **Traffic Lab**: `getProxyStatus` / `updateProxyConfig` / `listProxyExchanges` / `getProxyExchange` / `listProxyRules` / `createProxyRule` / `updateProxyRule` / `deleteProxyRule` / `listProxyIntercepts` / `decideProxyIntercept` / `replayProxyRequest` / `runProxyParamStudy`
 
 ### Typed Tools, Zod Schemas, Structured Outputs, Hooks & Managed Server
 - `defineTool({ name, description, schema, handler })` accepts either plain JSON Schema **or any Zod v3/v4 schema** (zero runtime dependency on `zod`, with automatic `safeParse` input validation!) and passes straight into `client.runTurn({ tools: [...] })` with automatic declaration and cleanup.
@@ -142,6 +158,8 @@ Every example under `examples/` is type-checked in CI (`pnpm check:examples`). B
 | `question_answered` | Question resolved (`question_id`) |
 | `client_tool_request` | Waiting for `resolveClientTool` (`approval_id` = request ID, `tool`, `input`) |
 | `hook_request` | Waiting for `resolveClientHook` (`hook_id`, `hook_event`: `pre_tool_use` / `post_tool_use`, `tool`, `input`, `output`) |
+| `tab_updated` | Stateful Workspace tab opened, updated, scrolled, pinned, or closed (`input`) |
+| `memory_retrieved` | Automatic agentic memory retrieval attached relevant entries (`input`) |
 | `delegate_started` / `delegate_completed` / `delegate_failed` | Sub-agent delegation lifecycle (`delegation_id`, `agent`) |
 | `run_completed` | Terminal success (`prompt_tokens`, `completion_tokens`, `total_tokens`, `cost_usd`, `turns`, `structured_output`, `duration_ms`) |
 | `run_failed` | Terminal failure or cancellation (`error`, `duration_ms`) |

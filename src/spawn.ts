@@ -6,7 +6,10 @@ import { homedir } from 'node:os';
 import { delimiter, join } from 'node:path';
 
 import { ProrootsClient } from './client.js';
+import { discoverRuntimeUrl, readRuntimeUrlSync } from './runtime.js';
 import { DEFAULT_BASE_URL, ProrootsError } from './types.js';
+
+export { discoverRuntimeUrl, readRuntimeUrlSync };
 
 export interface SpawnOptions {
   baseUrl?: string;
@@ -117,27 +120,39 @@ export class ManagedProrootsClient extends ProrootsClient {
 }
 
 /**
- * Connects to an already-running Proroots server if `/api/public/version` answers HTTP 200;
- * otherwise spawns a local `proroots` subprocess on a free loopback port with a random bearer
- * token and waits until ready.
+ * Connects to an already-running Proroots server if `/api/public/version` answers HTTP 200
+ * (checking `baseUrl`, `PROROOTS_URL`, live `runtime.json` discovery, and `DEFAULT_BASE_URL`);
+ * otherwise spawns a local headless `proroots` subprocess on a free loopback port with a
+ * random bearer token and waits until ready.
  */
 export async function connectOrSpawn(
   options: SpawnOptions = {},
 ): Promise<ManagedProrootsClient> {
-  const probeUrl = (options.baseUrl ?? process.env.PROROOTS_URL ?? DEFAULT_BASE_URL)
-    .trim()
-    .replace(/\/+$/, '');
+  const candidates: string[] = [];
+  const explicit = options.baseUrl?.trim().replace(/\/+$/, '');
+  const envUrl = process.env.PROROOTS_URL?.trim().replace(/\/+$/, '');
+  if (explicit) {
+    candidates.push(explicit);
+  } else if (envUrl) {
+    candidates.push(envUrl);
+  } else {
+    const discovered = await discoverRuntimeUrl(options.configDir);
+    if (discovered) candidates.push(discovered);
+    candidates.push(DEFAULT_BASE_URL);
+  }
 
-  try {
-    const res = await fetch(`${probeUrl}/api/public/version`, {
-      redirect: 'manual',
-      signal: AbortSignal.timeout(1500),
-    });
-    if (res.status === 200) {
-      return new ManagedProrootsClient({ baseUrl: probeUrl, authToken: options.authToken }, null);
+  for (const probeUrl of candidates) {
+    try {
+      const res = await fetch(`${probeUrl}/api/public/version`, {
+        redirect: 'manual',
+        signal: AbortSignal.timeout(1500),
+      });
+      if (res.status === 200) {
+        return new ManagedProrootsClient({ baseUrl: probeUrl, authToken: options.authToken }, null);
+      }
+    } catch {
+      // try next candidate or fall through to spawn
     }
-  } catch {
-    // not running; fall through to spawn
   }
 
   const bin = findProrootsBinary(options.binaryPath);
@@ -147,6 +162,8 @@ export async function connectOrSpawn(
 
   const env: NodeJS.ProcessEnv = {
     ...process.env,
+    PROROOTS_HEADLESS: '1',
+    PROROOTS_NO_BROWSER: '1',
     PROROOTS_ADDR: addr,
     PROROOTS_AUTH_TOKEN: token,
     ...options.extraEnv,
@@ -154,7 +171,7 @@ export async function connectOrSpawn(
   if (options.configDir) env.PROROOTS_CONFIG_DIR = options.configDir;
   if (options.dbPath) env.PROROOTS_DB = options.dbPath;
 
-  const child = spawn(bin, [], { env, stdio: 'ignore' });
+  const child = spawn(bin, ['--headless'], { env, stdio: 'ignore', windowsHide: true });
   const baseUrl = `http://${addr}`;
   const managed = new ManagedProrootsClient({ baseUrl, authToken: token }, child);
 

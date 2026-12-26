@@ -1,6 +1,10 @@
 export const API_CONTRACT = 1;
 export const DEFAULT_BASE_URL = 'http://127.0.0.1:8080';
 
+export const AGENT_GENERAL = 'crew-general';
+export const AGENT_PLAN = 'plan';
+export const AGENT_EXPLORE = 'explore';
+
 export class ProrootsError extends Error {
   constructor(message: string) {
     super(message);
@@ -32,9 +36,14 @@ export interface ServerConfig {
   version: string;
   api_contract: number;
   default_agent: string;
+  default_model?: string;
+  needs_setup?: boolean;
+  crew_done?: boolean;
   channel?: string;
   update_available?: boolean;
   latest_version?: string;
+  browser_engine?: string;
+  browser_profile_mode?: string;
 }
 
 export interface Agent {
@@ -55,18 +64,83 @@ export interface ConversationMessage {
   created_at?: string;
 }
 
+export interface ActiveRunInfo {
+  run_id: string;
+  agent_id: string;
+}
+
 export interface Conversation {
   id: string;
   title: string;
   cwd?: string;
+  workspace_id?: string;
+  ephemeral_workspace?: string;
   kind?: string;
   fork_of?: string;
+  agent_id?: string;
+  model_ref?: string;
+  context_mode?: string;
   tool_mode?: string;
   reasoning_effort?: string;
   run_mode?: string;
+  archived?: boolean;
+  bookmarked?: boolean;
+  tags?: string[];
   created_at?: string;
   updated_at?: string;
   messages?: ConversationMessage[];
+  has_more_messages?: boolean;
+  total_messages?: number;
+  active_run?: ActiveRunInfo | null;
+}
+
+export interface ConversationMessagesPage {
+  messages: ConversationMessage[];
+  has_more: boolean;
+  total_messages: number;
+}
+
+export interface TabDescriptor {
+  tab_id: string;
+  kind: string;
+  title?: string;
+  path?: string;
+  url?: string;
+  offset_line?: number;
+  limit_lines?: number;
+  total_lines?: number;
+  pinned?: boolean;
+  updated_at?: string;
+}
+
+export interface ConversationTabsState {
+  enabled: boolean;
+  context_mode: string;
+  effective_mode: string;
+  tabs: TabDescriptor[];
+  estimated_tokens: number;
+  limits?: Record<string, unknown>;
+}
+
+export interface TabActionRequest {
+  action:
+    | 'set_mode'
+    | 'open_file'
+    | 'scroll'
+    | 'pin'
+    | 'unpin'
+    | 'close'
+    | 'clear'
+    | 'reset_terminal'
+    | 'reset_repl'
+    | (string & {});
+  context_mode?: string;
+  tab_id?: string;
+  path?: string;
+  offset?: number;
+  limit?: number;
+  pinned?: boolean;
+  kind?: string;
 }
 
 export interface ConversationList {
@@ -100,9 +174,11 @@ export type RunEventType =
   | 'queued_message_delivered'
   | 'memory_retrieved'
   | 'hook_request'
+  | 'tab_updated'
   | (string & {});
 
 export interface RunEvent {
+  sequence?: number;
   type: RunEventType;
   run_id?: string;
   agent?: string;
@@ -124,6 +200,7 @@ export interface RunEvent {
   cost_usd?: number;
   turns?: number;
   structured_output?: unknown;
+  receipt?: string;
   error?: string;
   duration_ms?: number;
 }
@@ -258,4 +335,143 @@ export interface AutomationEvent {
   step_id?: string;
   status?: string;
   raw: Record<string, unknown>;
+}
+
+export interface Workspace {
+  id: string;
+  name: string;
+  path: string;
+  sandbox?: boolean;
+  sandbox_image?: string;
+  sandbox_setup?: string;
+  conversation_count?: number;
+  is_repo?: boolean;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface WorkspaceOptions {
+  name?: string;
+  path?: string;
+  sandbox?: boolean;
+  sandbox_image?: string;
+  sandbox_setup?: string;
+}
+
+export interface Teammate {
+  id: string;
+  name: string;
+  agent_id: string;
+  workspace_id?: string;
+  home_conversation_id?: string;
+  paused?: boolean;
+  structure_access?: string;
+  instructions?: string;
+  skills?: string[];
+  reports_to?: string;
+  tier?: string;
+  role?: string;
+  department?: string;
+  can_notify_human?: string;
+  schedules?: Record<string, unknown>[];
+}
+
+export interface HireTeammateOptions {
+  name: string;
+  agent_id?: string;
+  category_id?: string;
+  template_member?: string;
+  model_ref?: string;
+  workspace_id?: string;
+  structure_access?: string;
+  reports_to?: string;
+  tier?: string;
+  role?: string;
+  department?: string;
+  can_notify_human?: string;
+}
+
+export interface CloneTeammateOptions {
+  name: string;
+  workspace_id?: string;
+  role?: string;
+}
+
+export interface CrewProvisionOptions {
+  categories: string[];
+  teammates?: string[];
+  model_ref?: string;
+  workspace_id?: string;
+  name_suffix?: string;
+  skip_always_general?: boolean;
+}
+
+export interface HireCrewTeammateOptions {
+  model_ref?: string;
+  workspace_id?: string;
+  name_suffix?: string;
+  custom_name?: string;
+}
+
+export interface Memory {
+  id: string;
+  agent_id?: string;
+  content: string;
+  status?: string;
+  source?: string;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface UserProfile {
+  content: string;
+  draft_content?: string;
+  updated_at?: string;
+}
+
+export interface KnowledgeSearchOptions {
+  query?: string;
+  domain?: string;
+  language?: string;
+  kind?: string;
+  tag?: string;
+  space?: string;
+  workspace_id?: string;
+  teammate_id?: string;
+  agent_id?: string;
+  verified?: boolean;
+  include_superseded?: boolean;
+  expand_related?: boolean;
+  limit?: number;
+  offset?: number;
+}
+
+export interface CodeAuditFindingFilter {
+  pillar?: string;
+  severity?: string;
+  verdict?: string;
+  triage_status?: string;
+  path?: string;
+  cwe?: string;
+  q?: string;
+  include_fp?: boolean;
+  only_new?: boolean;
+  limit?: number;
+  offset?: number;
+}
+
+export interface ProxyExchangeFilter {
+  session_id?: string;
+  conversation_id?: string;
+  in_scope?: boolean;
+  method?: string;
+  status_class?: string;
+  mime?: string;
+  hide_static?: boolean;
+  source?: string;
+  modified_only?: boolean;
+  intercepted_only?: boolean;
+  q?: string;
+  limit?: number;
+  offset?: number;
 }

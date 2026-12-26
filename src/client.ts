@@ -3,6 +3,7 @@ import { isIP } from 'node:net';
 import WebSocket from 'ws';
 
 import { parseStructuredOutput, schemaFromZod } from './schema.js';
+import { readRuntimeUrlSync } from './runtime.js';
 import {
   API_CONTRACT,
   DEFAULT_BASE_URL,
@@ -14,24 +15,42 @@ import {
   type AutomationRun,
   type AutomationRunDetail,
   type ClientToolDef,
+  type CloneTeammateOptions,
+  type CodeAuditFindingFilter,
   type Conversation,
   type ConversationList,
+  type ConversationMessage,
+  type ConversationMessagesPage,
+  type ConversationTabsState,
+  type CrewProvisionOptions,
+  type HireCrewTeammateOptions,
+  type HireTeammateOptions,
   type HookDecision,
+  type KnowledgeSearchOptions,
+  type Memory,
+  type ProxyExchangeFilter,
   type RunEvent,
   type RunRecord,
   type SendMessageOptions,
   type ServerConfig,
+  type TabActionRequest,
+  type Teammate,
   type ToolHandler,
   type TurnOptions,
   type TurnResult,
+  type UserProfile,
+  type Workspace,
+  type WorkspaceOptions,
 } from './types.js';
 
 /** Configuration options for constructing a {@link ProrootsClient}. */
 export interface ClientOptions {
-  /** Base URL of the Proroots server (defaults to `PROROOTS_URL` or `http://127.0.0.1:8080`). */
+  /** Base URL of the Proroots server (defaults to `PROROOTS_URL`, live `runtime.json`, or `http://127.0.0.1:8080`). */
   baseUrl?: string;
   /** Optional bearer token (defaults to `PROROOTS_AUTH_TOKEN`, falling back to `PROROOTS_API_KEY`). */
   authToken?: string;
+  /** Optional config directory override when reading `<configDir>/runtime.json`. */
+  configDir?: string;
   /** Per-request JSON API timeout in milliseconds (default `30000`). */
   timeoutMs?: number;
   /** Multipart file upload timeout in milliseconds (default `300000`). */
@@ -124,7 +143,12 @@ export class ProrootsClient {
   private readonly fetchImpl: typeof globalThis.fetch;
 
   constructor(options: ClientOptions = {}) {
-    const rawUrl = (options.baseUrl ?? process.env.PROROOTS_URL ?? DEFAULT_BASE_URL)
+    const rawUrl = (
+      options.baseUrl?.trim() ||
+      process.env.PROROOTS_URL?.trim() ||
+      readRuntimeUrlSync(options.configDir) ||
+      DEFAULT_BASE_URL
+    )
       .trim()
       .replace(/\/+$/, '');
     this.parsedUrl = normalizeUrl(rawUrl);
@@ -408,6 +432,121 @@ export class ProrootsClient {
       signal,
       expectVoid: true,
     });
+  }
+
+  /** Binds a conversation to a workspace ID (`PATCH /api/conversations/{id}/workspace`). */
+  async setConversationWorkspace(
+    conversationId: string,
+    workspaceId: string,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const seg = escapeSegment(conversationId, 'conversationId');
+    await this.requestJson<void>('PATCH', `/api/conversations/${seg}/workspace`, {
+      body: { workspace_id: workspaceId },
+      signal,
+      expectVoid: true,
+    });
+  }
+
+  /** Arms or clears (`""`) the selected model on a conversation (`PATCH /api/conversations/{id}/model`). */
+  async setConversationModel(
+    conversationId: string,
+    modelRef: string,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const seg = escapeSegment(conversationId, 'conversationId');
+    await this.requestJson<void>('PATCH', `/api/conversations/${seg}/model`, {
+      body: { model_ref: modelRef },
+      signal,
+      expectVoid: true,
+    });
+  }
+
+  /** Selects an agent on a conversation (`PATCH /api/conversations/{id}/agent`). */
+  async setConversationAgent(
+    conversationId: string,
+    agentId: string,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const seg = escapeSegment(conversationId, 'conversationId');
+    await this.requestJson<void>('PATCH', `/api/conversations/${seg}/agent`, {
+      body: { agent_id: agentId },
+      signal,
+      expectVoid: true,
+    });
+  }
+
+  /** Fetches paginated messages (`GET /api/conversations/{id}/messages`). */
+  async listConversationMessages(
+    conversationId: string,
+    opts: { limit?: number; beforeId?: number } = {},
+    signal?: AbortSignal,
+  ): Promise<ConversationMessagesPage> {
+    const seg = escapeSegment(conversationId, 'conversationId');
+    const params = new URLSearchParams();
+    if (opts.limit && opts.limit > 0) params.set('limit', String(opts.limit));
+    if (opts.beforeId && opts.beforeId > 0) params.set('before_id', String(opts.beforeId));
+    const qs = params.toString();
+    return this.requestJson<ConversationMessagesPage>(
+      'GET',
+      `/api/conversations/${seg}/messages${qs ? `?${qs}` : ''}`,
+      { signal },
+    );
+  }
+
+  /** Inspects Stateful Workspace tabs and context mode (`GET /api/conversations/{id}/tabs`). */
+  async getConversationTabs(
+    conversationId: string,
+    signal?: AbortSignal,
+  ): Promise<ConversationTabsState> {
+    const seg = escapeSegment(conversationId, 'conversationId');
+    return this.requestJson<ConversationTabsState>('GET', `/api/conversations/${seg}/tabs`, {
+      signal,
+    });
+  }
+
+  /** Reads one Stateful Workspace tab's live viewport (`GET /api/conversations/{id}/tabs/content`). */
+  async getConversationTabContent(
+    conversationId: string,
+    tabId: string,
+    signal?: AbortSignal,
+  ): Promise<Record<string, unknown>> {
+    const seg = escapeSegment(conversationId, 'conversationId');
+    if (!tabId.trim()) {
+      throw new ProrootsError('proroots: tabId is required');
+    }
+    const qs = new URLSearchParams({ tab_id: tabId }).toString();
+    return this.requestJson<Record<string, unknown>>(
+      'GET',
+      `/api/conversations/${seg}/tabs/content?${qs}`,
+      { signal },
+    );
+  }
+
+  /** Executes a Stateful Workspace tab action (`POST /api/conversations/{id}/tabs`). */
+  async updateConversationTabs(
+    conversationId: string,
+    req: TabActionRequest,
+    signal?: AbortSignal,
+  ): Promise<ConversationTabsState> {
+    const seg = escapeSegment(conversationId, 'conversationId');
+    return this.requestJson<ConversationTabsState>('POST', `/api/conversations/${seg}/tabs`, {
+      body: req,
+      signal,
+    });
+  }
+
+  /** Sets per-conversation context mode (`""`, `"classic"`, or `"stateful"`). */
+  async setConversationContextMode(
+    conversationId: string,
+    contextMode: string,
+    signal?: AbortSignal,
+  ): Promise<ConversationTabsState> {
+    return this.updateConversationTabs(
+      conversationId,
+      { action: 'set_mode', context_mode: contextMode },
+      signal,
+    );
   }
 
   /** Summarizes older transcript turns (`POST /api/conversations/{id}/compact`). */
@@ -1285,5 +1424,651 @@ export class ProrootsClient {
         signal,
       },
     );
+  }
+
+  // --- Workspaces ---
+
+  async listWorkspaces(signal?: AbortSignal): Promise<Workspace[]> {
+    return (await this.requestJson<Workspace[] | null>('GET', '/api/workspaces', { signal })) ?? [];
+  }
+
+  async getWorkspace(workspaceId: string, signal?: AbortSignal): Promise<Workspace> {
+    const seg = escapeSegment(workspaceId, 'workspaceId');
+    return this.requestJson<Workspace>('GET', `/api/workspaces/${seg}`, { signal });
+  }
+
+  async createWorkspace(opts: WorkspaceOptions, signal?: AbortSignal): Promise<Workspace> {
+    return this.requestJson<Workspace>('POST', '/api/workspaces', { body: opts, signal });
+  }
+
+  async updateWorkspace(
+    workspaceId: string,
+    opts: WorkspaceOptions,
+    signal?: AbortSignal,
+  ): Promise<Workspace> {
+    const seg = escapeSegment(workspaceId, 'workspaceId');
+    return this.requestJson<Workspace>('PATCH', `/api/workspaces/${seg}`, { body: opts, signal });
+  }
+
+  async deleteWorkspace(workspaceId: string, signal?: AbortSignal): Promise<void> {
+    const seg = escapeSegment(workspaceId, 'workspaceId');
+    await this.requestJson<void>('DELETE', `/api/workspaces/${seg}`, { signal, expectVoid: true });
+  }
+
+  // --- Team, Multi-Project Crew, Channels, Work Orders & Peer Activity ---
+
+  async hireTeammate(opts: HireTeammateOptions, signal?: AbortSignal): Promise<Teammate> {
+    return this.requestJson<Teammate>('POST', '/api/team/teammates', { body: opts, signal });
+  }
+
+  async cloneTeammate(
+    teammateId: string,
+    opts: CloneTeammateOptions,
+    signal?: AbortSignal,
+  ): Promise<Teammate> {
+    const seg = escapeSegment(teammateId, 'teammateId');
+    return this.requestJson<Teammate>('POST', `/api/team/teammates/${seg}/clone`, {
+      body: opts,
+      signal,
+    });
+  }
+
+  async getTeammate(teammateId: string, signal?: AbortSignal): Promise<Teammate> {
+    const seg = escapeSegment(teammateId, 'teammateId');
+    return this.requestJson<Teammate>('GET', `/api/team/teammates/${seg}`, { signal });
+  }
+
+  async updateTeammate(
+    teammateId: string,
+    patch: Record<string, unknown>,
+    signal?: AbortSignal,
+  ): Promise<Teammate> {
+    const seg = escapeSegment(teammateId, 'teammateId');
+    return this.requestJson<Teammate>('PUT', `/api/team/teammates/${seg}`, {
+      body: patch,
+      signal,
+    });
+  }
+
+  async deleteTeammate(teammateId: string, signal?: AbortSignal): Promise<void> {
+    const seg = escapeSegment(teammateId, 'teammateId');
+    await this.requestJson<void>('DELETE', `/api/team/teammates/${seg}`, {
+      signal,
+      expectVoid: true,
+    });
+  }
+
+  async createChannel(
+    name: string,
+    description: string,
+    workspaceId = '',
+    signal?: AbortSignal,
+  ): Promise<Record<string, unknown>> {
+    const body: Record<string, unknown> = { name, description };
+    if (workspaceId) body.workspace_id = workspaceId;
+    return this.requestJson<Record<string, unknown>>('POST', '/api/team/channels', {
+      body,
+      signal,
+    });
+  }
+
+  async getChannel(channelId: string, signal?: AbortSignal): Promise<Record<string, unknown>> {
+    const seg = escapeSegment(channelId, 'channelId');
+    return this.requestJson<Record<string, unknown>>('GET', `/api/team/channels/${seg}`, {
+      signal,
+    });
+  }
+
+  async listChannelMessages(
+    channelId: string,
+    opts: { limit?: number; beforeId?: number } = {},
+    signal?: AbortSignal,
+  ): Promise<ConversationMessage[]> {
+    const seg = escapeSegment(channelId, 'channelId');
+    const params = new URLSearchParams();
+    if (opts.limit && opts.limit > 0) params.set('limit', String(opts.limit));
+    if (opts.beforeId && opts.beforeId > 0) params.set('before_id', String(opts.beforeId));
+    const qs = params.toString();
+    const raw = await this.requestJson<ConversationMessagesPage | ConversationMessage[]>(
+      'GET',
+      `/api/team/channels/${seg}/messages${qs ? `?${qs}` : ''}`,
+      { signal },
+    );
+    return Array.isArray(raw) ? raw : (raw?.messages ?? []);
+  }
+
+  async setChannelWorkspace(
+    channelId: string,
+    workspaceId: string,
+    signal?: AbortSignal,
+  ): Promise<Record<string, unknown>> {
+    const seg = escapeSegment(channelId, 'channelId');
+    return this.requestJson<Record<string, unknown>>('PUT', `/api/team/channels/${seg}/workspace`, {
+      body: { workspace_id: workspaceId },
+      signal,
+    });
+  }
+
+  async addChannelMember(
+    channelId: string,
+    teammateId: string,
+    role = '',
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const seg = escapeSegment(channelId, 'channelId');
+    const body: Record<string, string> = { kind: 'teammate', ref_id: teammateId };
+    if (role) body.role = role;
+    await this.requestJson<void>('POST', `/api/team/channels/${seg}/members`, {
+      body,
+      signal,
+      expectVoid: true,
+    });
+  }
+
+  async removeChannelMember(
+    channelId: string,
+    teammateId: string,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const cSeg = escapeSegment(channelId, 'channelId');
+    const tSeg = escapeSegment(teammateId, 'teammateId');
+    await this.requestJson<void>(
+      'DELETE',
+      `/api/team/channels/${cSeg}/members/teammate/${tSeg}`,
+      { signal, expectVoid: true },
+    );
+  }
+
+  async deleteChannel(channelId: string, signal?: AbortSignal): Promise<void> {
+    const seg = escapeSegment(channelId, 'channelId');
+    await this.requestJson<void>('DELETE', `/api/team/channels/${seg}`, {
+      signal,
+      expectVoid: true,
+    });
+  }
+
+  async listWorkOrders(
+    opts: { status?: string; teammateId?: string; batchId?: string } = {},
+    signal?: AbortSignal,
+  ): Promise<Record<string, unknown>[]> {
+    const params = new URLSearchParams();
+    if (opts.status) params.set('status', opts.status);
+    if (opts.teammateId) params.set('teammate_id', opts.teammateId);
+    if (opts.batchId) params.set('batch_id', opts.batchId);
+    const qs = params.toString();
+    const out = await this.requestJson<{ work_orders?: Record<string, unknown>[] }>(
+      'GET',
+      `/api/team/work-orders${qs ? `?${qs}` : ''}`,
+      { signal },
+    );
+    return out?.work_orders ?? [];
+  }
+
+  async listPeerThreads(signal?: AbortSignal): Promise<Record<string, unknown>[]> {
+    const out = await this.requestJson<{ peer_threads?: Record<string, unknown>[] }>(
+      'GET',
+      '/api/team/peer-threads',
+      { signal },
+    );
+    return out?.peer_threads ?? [];
+  }
+
+  async getPeerThreadMessages(
+    threadId: string,
+    limit = 0,
+    signal?: AbortSignal,
+  ): Promise<Record<string, unknown>> {
+    const seg = escapeSegment(threadId, 'threadId');
+    const qs = limit > 0 ? `?limit=${limit}` : '';
+    return this.requestJson<Record<string, unknown>>(
+      'GET',
+      `/api/team/peer-threads/${seg}/messages${qs}`,
+      { signal },
+    );
+  }
+
+  async getCrewCatalog(signal?: AbortSignal): Promise<Record<string, unknown>[]> {
+    return (
+      (await this.requestJson<Record<string, unknown>[] | null>('GET', '/api/admin/crew', {
+        signal,
+      })) ?? []
+    );
+  }
+
+  async provisionCrew(
+    opts: CrewProvisionOptions,
+    signal?: AbortSignal,
+  ): Promise<Record<string, unknown>> {
+    return this.requestJson<Record<string, unknown>>('POST', '/api/admin/crew/provision', {
+      body: opts,
+      signal,
+    });
+  }
+
+  async hireCrewTeammate(
+    templateName: string,
+    opts: HireCrewTeammateOptions = {},
+    signal?: AbortSignal,
+  ): Promise<Record<string, unknown>> {
+    const seg = escapeSegment(templateName, 'templateName');
+    return this.requestJson<Record<string, unknown>>(
+      'POST',
+      `/api/admin/crew/teammates/${seg}/hire`,
+      { body: opts, signal },
+    );
+  }
+
+  // --- Cognitive Memory, User Profile & Hybrid Knowledge Graph ---
+
+  async getUserProfile(signal?: AbortSignal): Promise<UserProfile> {
+    return this.requestJson<UserProfile>('GET', '/api/user-profile', { signal });
+  }
+
+  async saveUserProfile(content: string, signal?: AbortSignal): Promise<UserProfile> {
+    return this.requestJson<UserProfile>('POST', '/api/user-profile', {
+      body: { content },
+      signal,
+    });
+  }
+
+  async listMemories(signal?: AbortSignal): Promise<Memory[]> {
+    return (await this.requestJson<Memory[] | null>('GET', '/api/memories', { signal })) ?? [];
+  }
+
+  async createMemory(content: string, signal?: AbortSignal): Promise<Memory> {
+    return this.requestJson<Memory>('POST', '/api/memories', { body: { content }, signal });
+  }
+
+  async approveMemory(memoryId: string, signal?: AbortSignal): Promise<Memory> {
+    const seg = escapeSegment(memoryId, 'memoryId');
+    return this.requestJson<Memory>('POST', `/api/memories/${seg}/approve`, { signal });
+  }
+
+  async deleteMemory(memoryId: string, signal?: AbortSignal): Promise<void> {
+    const seg = escapeSegment(memoryId, 'memoryId');
+    await this.requestJson<void>('DELETE', `/api/memories/${seg}`, { signal, expectVoid: true });
+  }
+
+  async listAgentMemories(agentId: string, signal?: AbortSignal): Promise<Memory[]> {
+    const seg = escapeSegment(agentId, 'agentId');
+    return (
+      (await this.requestJson<Memory[] | null>('GET', `/api/agents/${seg}/memories`, {
+        signal,
+      })) ?? []
+    );
+  }
+
+  async createAgentMemory(
+    agentId: string,
+    content: string,
+    signal?: AbortSignal,
+  ): Promise<Memory> {
+    const seg = escapeSegment(agentId, 'agentId');
+    return this.requestJson<Memory>('POST', `/api/agents/${seg}/memories`, {
+      body: { content },
+      signal,
+    });
+  }
+
+  async searchKnowledge(
+    opts: KnowledgeSearchOptions = {},
+    signal?: AbortSignal,
+  ): Promise<Record<string, unknown>> {
+    const params = new URLSearchParams();
+    if (opts.query) params.set('q', opts.query);
+    if (opts.domain) params.set('domain', opts.domain);
+    if (opts.language) params.set('language', opts.language);
+    if (opts.kind) params.set('kind', opts.kind);
+    if (opts.tag) params.set('tag', opts.tag);
+    if (opts.space) params.set('space', opts.space);
+    if (opts.workspace_id) params.set('workspace_id', opts.workspace_id);
+    if (opts.teammate_id) params.set('teammate_id', opts.teammate_id);
+    if (opts.agent_id) params.set('agent_id', opts.agent_id);
+    if (opts.verified) params.set('verified', 'true');
+    if (opts.include_superseded) params.set('include_superseded', 'true');
+    if (opts.expand_related) params.set('expand_related', 'true');
+    if (opts.limit && opts.limit > 0) params.set('limit', String(opts.limit));
+    if (opts.offset && opts.offset > 0) params.set('offset', String(opts.offset));
+    const qs = params.toString();
+    return this.requestJson<Record<string, unknown>>(
+      'GET',
+      `/api/knowledge${qs ? `?${qs}` : ''}`,
+      { signal },
+    );
+  }
+
+  async getKnowledgeStats(signal?: AbortSignal): Promise<Record<string, unknown>> {
+    return this.requestJson<Record<string, unknown>>('GET', '/api/knowledge/stats', { signal });
+  }
+
+  async getKnowledge(entryId: string, signal?: AbortSignal): Promise<Record<string, unknown>> {
+    const seg = escapeSegment(entryId, 'entryId');
+    return this.requestJson<Record<string, unknown>>('GET', `/api/knowledge/${seg}`, { signal });
+  }
+
+  async createKnowledge(
+    payload: Record<string, unknown>,
+    signal?: AbortSignal,
+  ): Promise<Record<string, unknown>> {
+    return this.requestJson<Record<string, unknown>>('POST', '/api/knowledge', {
+      body: payload,
+      signal,
+    });
+  }
+
+  async deleteKnowledge(entryId: string, signal?: AbortSignal): Promise<void> {
+    const seg = escapeSegment(entryId, 'entryId');
+    await this.requestJson<void>('DELETE', `/api/knowledge/${seg}`, { signal, expectVoid: true });
+  }
+
+  async getKnowledgeGraph(
+    opts: { space?: string; limit?: number } = {},
+    signal?: AbortSignal,
+  ): Promise<Record<string, unknown>> {
+    const params = new URLSearchParams();
+    if (opts.space) params.set('space', opts.space);
+    if (opts.limit && opts.limit > 0) params.set('limit', String(opts.limit));
+    const qs = params.toString();
+    return this.requestJson<Record<string, unknown>>(
+      'GET',
+      `/api/knowledge/graph${qs ? `?${qs}` : ''}`,
+      { signal },
+    );
+  }
+
+  // --- Code Audit, Reverse Lab & Traffic Lab ---
+
+  async startCodeAudit(
+    workspaceId: string,
+    options: Record<string, unknown> = {},
+    signal?: AbortSignal,
+  ): Promise<Record<string, unknown>> {
+    const seg = escapeSegment(workspaceId, 'workspaceId');
+    return this.requestJson<Record<string, unknown>>('POST', `/api/workspaces/${seg}/audits`, {
+      body: options,
+      signal,
+    });
+  }
+
+  async listWorkspaceCodeAudits(
+    workspaceId: string,
+    opts: { branch?: string; limit?: number } = {},
+    signal?: AbortSignal,
+  ): Promise<Record<string, unknown>[]> {
+    const seg = escapeSegment(workspaceId, 'workspaceId');
+    const params = new URLSearchParams();
+    if (opts.branch) params.set('branch', opts.branch);
+    if (opts.limit && opts.limit > 0) params.set('limit', String(opts.limit));
+    const qs = params.toString();
+    const out = await this.requestJson<{ scans?: Record<string, unknown>[] }>(
+      'GET',
+      `/api/workspaces/${seg}/audits${qs ? `?${qs}` : ''}`,
+      { signal },
+    );
+    return out?.scans ?? [];
+  }
+
+  async listWorkspaceCodeAuditBranches(
+    workspaceId: string,
+    signal?: AbortSignal,
+  ): Promise<Record<string, unknown>> {
+    const seg = escapeSegment(workspaceId, 'workspaceId');
+    return this.requestJson<Record<string, unknown>>(
+      'GET',
+      `/api/workspaces/${seg}/audits/branches`,
+      { signal },
+    );
+  }
+
+  async listCodeAudits(
+    opts: { workspaceId?: string; branch?: string; limit?: number } = {},
+    signal?: AbortSignal,
+  ): Promise<Record<string, unknown>[]> {
+    const params = new URLSearchParams();
+    if (opts.workspaceId) params.set('workspace_id', opts.workspaceId);
+    if (opts.branch) params.set('branch', opts.branch);
+    if (opts.limit && opts.limit > 0) params.set('limit', String(opts.limit));
+    const qs = params.toString();
+    const out = await this.requestJson<{ scans?: Record<string, unknown>[] }>(
+      'GET',
+      `/api/audits${qs ? `?${qs}` : ''}`,
+      { signal },
+    );
+    return out?.scans ?? [];
+  }
+
+  async getCodeAudit(scanId: string, signal?: AbortSignal): Promise<Record<string, unknown>> {
+    const seg = escapeSegment(scanId, 'scanId');
+    return this.requestJson<Record<string, unknown>>('GET', `/api/audits/${seg}`, { signal });
+  }
+
+  async cancelCodeAudit(scanId: string, signal?: AbortSignal): Promise<Record<string, unknown>> {
+    const seg = escapeSegment(scanId, 'scanId');
+    return this.requestJson<Record<string, unknown>>('POST', `/api/audits/${seg}/cancel`, {
+      signal,
+    });
+  }
+
+  async listCodeAuditFindings(
+    scanId: string,
+    filter: CodeAuditFindingFilter = {},
+    signal?: AbortSignal,
+  ): Promise<Record<string, unknown>> {
+    const seg = escapeSegment(scanId, 'scanId');
+    const params = new URLSearchParams();
+    for (const [k, v] of Object.entries(filter)) {
+      if (v === undefined || v === '' || v === false) continue;
+      params.set(k, v === true ? 'true' : String(v));
+    }
+    const qs = params.toString();
+    return this.requestJson<Record<string, unknown>>(
+      'GET',
+      `/api/audits/${seg}/findings${qs ? `?${qs}` : ''}`,
+      { signal },
+    );
+  }
+
+  async triageCodeAuditFinding(
+    scanId: string,
+    findingId: string,
+    triageStatus: string,
+    note = '',
+    signal?: AbortSignal,
+  ): Promise<Record<string, unknown>> {
+    const sSeg = escapeSegment(scanId, 'scanId');
+    const fSeg = escapeSegment(findingId, 'findingId');
+    return this.requestJson<Record<string, unknown>>(
+      'PATCH',
+      `/api/audits/${sSeg}/findings/${fSeg}`,
+      {
+        body: { triage_status: triageStatus, note },
+        signal,
+      },
+    );
+  }
+
+  async remediateCodeAuditFindings(
+    scanId: string,
+    options: Record<string, unknown> = {},
+    signal?: AbortSignal,
+  ): Promise<Record<string, unknown>> {
+    const seg = escapeSegment(scanId, 'scanId');
+    return this.requestJson<Record<string, unknown>>('POST', `/api/audits/${seg}/remediate`, {
+      body: options,
+      signal,
+    });
+  }
+
+  async listSpecimens(
+    opts: { workspaceId?: string; conversationId?: string; limit?: number } = {},
+    signal?: AbortSignal,
+  ): Promise<Record<string, unknown>[]> {
+    const params = new URLSearchParams();
+    if (opts.workspaceId) params.set('workspace_id', opts.workspaceId);
+    if (opts.conversationId) params.set('conversation_id', opts.conversationId);
+    if (opts.limit && opts.limit > 0) params.set('limit', String(opts.limit));
+    const qs = params.toString();
+    const out = await this.requestJson<{ specimens?: Record<string, unknown>[] }>(
+      'GET',
+      `/api/relab/specimens${qs ? `?${qs}` : ''}`,
+      { signal },
+    );
+    return out?.specimens ?? [];
+  }
+
+  async ingestSpecimen(
+    payload: Record<string, unknown>,
+    signal?: AbortSignal,
+  ): Promise<Record<string, unknown>> {
+    return this.requestJson<Record<string, unknown>>('POST', '/api/relab/specimens', {
+      body: payload,
+      signal,
+    });
+  }
+
+  async getSpecimen(specimenId: string, signal?: AbortSignal): Promise<Record<string, unknown>> {
+    const seg = escapeSegment(specimenId, 'specimenId');
+    return this.requestJson<Record<string, unknown>>('GET', `/api/relab/specimens/${seg}`, {
+      signal,
+    });
+  }
+
+  async deleteSpecimen(specimenId: string, signal?: AbortSignal): Promise<void> {
+    const seg = escapeSegment(specimenId, 'specimenId');
+    await this.requestJson<void>('DELETE', `/api/relab/specimens/${seg}`, {
+      signal,
+      expectVoid: true,
+    });
+  }
+
+  async startSpecimenScan(
+    specimenId: string,
+    options: Record<string, unknown> = {},
+    signal?: AbortSignal,
+  ): Promise<Record<string, unknown>> {
+    const seg = escapeSegment(specimenId, 'specimenId');
+    return this.requestJson<Record<string, unknown>>(
+      'POST',
+      `/api/relab/specimens/${seg}/scans`,
+      { body: options, signal },
+    );
+  }
+
+  async getSpecimenScan(scanId: string, signal?: AbortSignal): Promise<Record<string, unknown>> {
+    const seg = escapeSegment(scanId, 'scanId');
+    return this.requestJson<Record<string, unknown>>('GET', `/api/relab/scans/${seg}`, { signal });
+  }
+
+  async getProxyStatus(signal?: AbortSignal): Promise<Record<string, unknown>> {
+    return this.requestJson<Record<string, unknown>>('GET', '/api/proxy/status', { signal });
+  }
+
+  async updateProxyConfig(
+    config: Record<string, unknown>,
+    signal?: AbortSignal,
+  ): Promise<Record<string, unknown>> {
+    return this.requestJson<Record<string, unknown>>('PUT', '/api/proxy/config', {
+      body: config,
+      signal,
+    });
+  }
+
+  async listProxyExchanges(
+    filter: ProxyExchangeFilter = {},
+    signal?: AbortSignal,
+  ): Promise<Record<string, unknown>> {
+    const params = new URLSearchParams();
+    for (const [k, v] of Object.entries(filter)) {
+      if (v === undefined || v === '' || v === false) continue;
+      params.set(k, v === true ? 'true' : String(v));
+    }
+    const qs = params.toString();
+    return this.requestJson<Record<string, unknown>>(
+      'GET',
+      `/api/proxy/exchanges${qs ? `?${qs}` : ''}`,
+      { signal },
+    );
+  }
+
+  async getProxyExchange(
+    exchangeId: string,
+    signal?: AbortSignal,
+  ): Promise<Record<string, unknown>> {
+    const seg = escapeSegment(exchangeId, 'exchangeId');
+    return this.requestJson<Record<string, unknown>>('GET', `/api/proxy/exchanges/${seg}`, {
+      signal,
+    });
+  }
+
+  async listProxyRules(sessionId = '', signal?: AbortSignal): Promise<Record<string, unknown>> {
+    const qs = sessionId ? `?${new URLSearchParams({ session_id: sessionId }).toString()}` : '';
+    return this.requestJson<Record<string, unknown>>('GET', `/api/proxy/rules${qs}`, { signal });
+  }
+
+  async createProxyRule(
+    rule: Record<string, unknown>,
+    signal?: AbortSignal,
+  ): Promise<Record<string, unknown>> {
+    return this.requestJson<Record<string, unknown>>('POST', '/api/proxy/rules', {
+      body: rule,
+      signal,
+    });
+  }
+
+  async updateProxyRule(
+    ruleId: string,
+    rule: Record<string, unknown>,
+    signal?: AbortSignal,
+  ): Promise<Record<string, unknown>> {
+    const seg = escapeSegment(ruleId, 'ruleId');
+    return this.requestJson<Record<string, unknown>>('PUT', `/api/proxy/rules/${seg}`, {
+      body: rule,
+      signal,
+    });
+  }
+
+  async deleteProxyRule(ruleId: string, signal?: AbortSignal): Promise<void> {
+    const seg = escapeSegment(ruleId, 'ruleId');
+    await this.requestJson<void>('DELETE', `/api/proxy/rules/${seg}`, {
+      signal,
+      expectVoid: true,
+    });
+  }
+
+  async listProxyIntercepts(signal?: AbortSignal): Promise<Record<string, unknown>> {
+    return this.requestJson<Record<string, unknown>>('GET', '/api/proxy/intercepts', { signal });
+  }
+
+  async decideProxyIntercept(
+    holdId: string,
+    decision: Record<string, unknown>,
+    signal?: AbortSignal,
+  ): Promise<Record<string, unknown>> {
+    const seg = escapeSegment(holdId, 'holdId');
+    return this.requestJson<Record<string, unknown>>(
+      'POST',
+      `/api/proxy/intercepts/${seg}/decide`,
+      { body: decision, signal },
+    );
+  }
+
+  async replayProxyRequest(
+    requestPayload: Record<string, unknown>,
+    signal?: AbortSignal,
+  ): Promise<Record<string, unknown>> {
+    return this.requestJson<Record<string, unknown>>('POST', '/api/proxy/replay', {
+      body: requestPayload,
+      signal,
+    });
+  }
+
+  async runProxyParamStudy(
+    studyPayload: Record<string, unknown>,
+    signal?: AbortSignal,
+  ): Promise<Record<string, unknown>> {
+    return this.requestJson<Record<string, unknown>>('POST', '/api/proxy/studies', {
+      body: studyPayload,
+      signal,
+    });
   }
 }
